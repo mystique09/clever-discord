@@ -1,0 +1,1735 @@
+package clever_discord
+
+import std.json.{JsonKind, JsonValue, parseJson}
+import std.strings.stringBuilder
+import tls13_p384.{
+  KEY_P256,
+  KEY_P384,
+  certParse,
+  ed25519PublicKey,
+  ed25519Sign,
+  tls13_client_new,
+  tls13_entropy_size,
+  tls13_state_size,
+  tls13_work_size
+}
+
+// Comprehensive property-based and deterministic protocol verification suite for `clever_discord`.
+// Covers Snowflakes, token security, intents, permissions, close codes, JSON codecs,
+// per-route + global rate limiting, DER trust anchors & `tls13_p384` cert parsing,
+// REST HTTP/1.1 framing, RFC 9112 chunked decoding, multipart/form-data, RFC 3986 URL
+// encoding, RFC 8032 Ed25519 interaction signature verification, and the Gateway v10
+// sans-I/O state machine.
+// Zero `unsafe`, zero `extern`.
+
+// ---- Shared Pure Test Helpers -------------------------------------------------------------
+
+private fun optStrEq(a: String?, b: &String): Bool {
+  if (a != null) {
+    val s: String = a
+    return s == b
+  }
+  false
+}
+
+private fun optU64Eq(a: U64?, b: U64): Bool {
+  if (a != null) {
+    val v: U64 = a
+    return v == b
+  }
+  false
+}
+
+private fun optI64Eq(a: I64?, b: I64): Bool {
+  if (a != null) {
+    val v: I64 = a
+    return v == b
+  }
+  false
+}
+
+private fun optBoolEq(a: Bool?, b: Bool): Bool {
+  if (a != null) {
+    val v: Bool = a
+    return v == b
+  }
+  false
+}
+
+private fun lawBytesStartsWith(haystack: &Bytes, prefix: &Bytes): Bool {
+  if (haystack.len < prefix.len) { return false }
+  for (i in 0u64 until prefix.len) {
+    if (haystack[i] != prefix[i]) { return false }
+  }
+  true
+}
+
+private fun lawBytesEndsWith(haystack: &Bytes, suffix: &Bytes): Bool {
+  if (haystack.len < suffix.len) { return false }
+  val start = haystack.len - suffix.len
+  for (i in 0u64 until suffix.len) {
+    if (haystack[start + i] != suffix[i]) { return false }
+  }
+  true
+}
+
+private fun lawBytesContains(haystack: &Bytes, needle: &Bytes): Bool {
+  if (needle.len == 0u64) { return true }
+  if (haystack.len < needle.len) { return false }
+  val limit = haystack.len - needle.len + 1u64
+  for (i in 0u64 until limit) {
+    var matched = true
+    for (j in 0u64 until needle.len) {
+      if (haystack[i + j] != needle[j]) {
+        matched = false
+        break
+      }
+    }
+    if (matched) { return true }
+  }
+  false
+}
+
+private fun lawHexDigitLower(n: U8): U8 =
+  if (n < 10u8) { 48u8 + n } else { 87u8 + n }
+
+private fun lawArr32ToHex(a: &Array<U8, 32>): String {
+  var out = Bytes.withCapacity(64u64)
+  for (i in 0u64 until 32u64) {
+    val b = a[i]
+    out.push(lawHexDigitLower((b >> 4) & 0x0Fu8))
+    out.push(lawHexDigitLower(b & 0x0Fu8))
+  }
+  String.fromUtf8(out) ?: ""
+}
+
+private fun lawArr64ToHex(a: &Array<U8, 64>): String {
+  var out = Bytes.withCapacity(128u64)
+  for (i in 0u64 until 64u64) {
+    val b = a[i]
+    out.push(lawHexDigitLower((b >> 4) & 0x0Fu8))
+    out.push(lawHexDigitLower(b & 0x0Fu8))
+  }
+  String.fromUtf8(out) ?: ""
+}
+
+private fun lawAppendHexU64(out: &mut Buf<U8>, v: U64) {
+  if (v == 0u64) {
+    out.push(48u8)
+    return
+  }
+  var rev = Bytes()
+  var x = v
+  while (x > 0u64) decreases (x) {
+    val nib = (x & 0x0Fu64).truncU8()
+    rev.push(lawHexDigitLower(nib))
+    x = x >> 4
+  }
+  var i = rev.len
+  while (i > 0u64) decreases (i) {
+    i = i - 1u64
+    out.push(rev[i])
+  }
+}
+
+private fun lawAppendChunk(out: &mut Buf<U8>, chunk: &Bytes) {
+  if (chunk.len == 0u64) { return }
+  lawAppendHexU64(out, chunk.len)
+  out.append(b"\r\n")
+  out.append(chunk)
+  out.append(b"\r\n")
+}
+
+private fun lawFormatMsAsSeconds(ms: U64): String {
+  val secs = ms / 1000u64
+  val rem = ms % 1000u64
+  val d0 = (rem / 100u64).truncU8()
+  val d1 = ((rem / 10u64) % 10u64).truncU8()
+  val d2 = (rem % 10u64).truncU8()
+  var sb = stringBuilder()
+  sb.addU64(secs)
+  sb.add(".")
+  sb.addChar((48u8 + d0).toU32())
+  sb.addChar((48u8 + d1).toU32())
+  sb.addChar((48u8 + d2).toU32())
+  sb.build()
+}
+
+private fun lawJsonArrItemAt(arr: &JsonValue, idx: U64): JsonValue? {
+  if (arr.kind() != JsonKind.Arr) { return null }
+  val n = arr.size()
+  if (idx >= n) { return null }
+  var p = arr.firstOf(arr.node())
+  for (i in 0u64 until idx) {
+    p = arr.nextOf(p)
+  }
+  arr.valueOf(p)
+}
+
+private fun lawReadyFrameJson(seq: U64, sessionId: &String, resumeUrl: &String): String =
+  "{\"op\":0,\"s\":$seq,\"t\":\"READY\",\"d\":{\"v\":10,\"user\":{\"id\":\"175928847299117063\",\"username\":\"cleverbot\",\"discriminator\":\"0\",\"global_name\":\"Clever Bot\",\"bot\":true,\"avatar\":\"av1\"},\"session_id\":\"$sessionId\",\"resume_gateway_url\":\"$resumeUrl\",\"guilds\":[{\"id\":\"1\"},{\"id\":\"2\"}]}}"
+
+private fun lawMakeReadyGatewayMachine(
+  sessionId: &String,
+  resumeUrl: &String,
+  seq: U64
+): GatewayMachine {
+  val noPres: PresenceConfig? = null
+  var gm = newGatewayMachine(botToken("bot-tok-test"), INTENT_DEFAULT_BOT, "", noPres)
+  val _c = gm.onConnected()
+  val _h = gm.onTextMessage("{\"op\":10,\"s\":null,\"t\":null,\"d\":{\"heartbeat_interval\":40000}}", 1000u64, 500u64)
+  val _r = gm.onTextMessage(lawReadyFrameJson(seq, sessionId, resumeUrl), 1100u64, 500u64)
+  gm
+}
+
+private fun lawActionSendOp(act: &GatewayAction): U64? = when (act) {
+  is GatewayAction.SendJson -> {
+    val envRes = decodeGatewayEnvelope(act.payload)
+    when (envRes) {
+      is Ok -> envRes.value.op
+      is Err -> null
+    }
+  }
+  else -> null
+}
+
+// ---- 1. Snowflakes (`types.clvr`) ---------------------------------------------------------
+
+// Official Discord documentation Snowflake example: 175928847299117063.
+law snowflake_official_discord_vector(): {
+  val parsed = parseSnowflake("175928847299117063")
+  val vecOk = when (parsed) {
+    is Ok -> {
+      val sf = parsed.value
+      sf.id == 175928847299117063u64 &&
+        sf.timestampMs() == 1462015105796u64 &&
+        sf.workerId() == 1u8 &&
+        sf.processId() == 0u8 &&
+        sf.increment() == 7u16 &&
+        !sf.isZero() &&
+        sf.toString() == "175928847299117063"
+    }
+    is Err -> false
+  }
+  val rebuilt = makeSnowflake(1462015105796u64, 1u8, 0u8, 7u16)
+  val zero = snowflakeZero()
+  vecOk &&
+    rebuilt == snowflake(175928847299117063u64) &&
+    zero.isZero() &&
+    zero.id == 0u64 &&
+    zero.timestampMs() == DISCORD_EPOCH_MS
+}
+
+// Property: makeSnowflake roundtrips all 4 components for arbitrary valid inputs.
+law snowflake_make_roundtrip_components(relTs: U64, worker: U8, proc: U8, inc: U16): {
+  val clampedRel = relTs & 0x3FF_FFFF_FFFFu64
+  val ts = DISCORD_EPOCH_MS + clampedRel
+  val w = worker & 0x1Fu8
+  val p = proc & 0x1Fu8
+  val i = inc & 0xFFFu16
+  val sf = makeSnowflake(ts, w, p, i)
+  sf.timestampMs() == ts &&
+    sf.workerId() == w &&
+    sf.processId() == p &&
+    sf.increment() == i
+}
+
+// Property: makeSnowflake clamps timestamps below DISCORD_EPOCH_MS and masks over-wide fields.
+law snowflake_make_clamps_pre_epoch_and_masks(rawTs: U64, worker: U8, proc: U8, inc: U16): {
+  val preEpochTs = rawTs % DISCORD_EPOCH_MS
+  val sf = makeSnowflake(preEpochTs, worker, proc, inc)
+  sf.timestampMs() == DISCORD_EPOCH_MS &&
+    sf.workerId() == (worker & 0x1Fu8) &&
+    sf.processId() == (proc & 0x1Fu8) &&
+    sf.increment() == (inc & 0xFFFu16)
+}
+
+// Property: parseSnowflake(snowflake(id).toString()) == Ok(snowflake(id)) for arbitrary U64.
+law snowflake_parse_to_string_roundtrip(id: U64): {
+  val sf = snowflake(id)
+  val r = parseSnowflake(sf.toString())
+  when (r) {
+    is Ok -> r.value == sf
+    is Err -> false
+  }
+}
+
+law snowflake_parse_rejects_invalid_and_accepts_bounds(): {
+  val badEmpty = parseSnowflake("")
+  val badAlpha = parseSnowflake("abc123")
+  val badNeg = parseSnowflake("-1")
+  val badPlus = parseSnowflake("+42")
+  val badSpace = parseSnowflake(" 175928847299117063")
+  val badTrail = parseSnowflake("175928847299117063 ")
+  val badOverflow = parseSnowflake("18446744073709551616")
+  val badHuge = parseSnowflake("999999999999999999999999")
+  val okZero = parseSnowflake("0")
+  val okMax = parseSnowflake("18446744073709551615")
+
+  val rejOk = (when (badEmpty) { is Err -> true; is Ok -> false }) &&
+    (when (badAlpha) { is Err -> true; is Ok -> false }) &&
+    (when (badNeg) { is Err -> true; is Ok -> false }) &&
+    (when (badPlus) { is Err -> true; is Ok -> false }) &&
+    (when (badSpace) { is Err -> true; is Ok -> false }) &&
+    (when (badTrail) { is Err -> true; is Ok -> false }) &&
+    (when (badOverflow) { is Err -> true; is Ok -> false }) &&
+    (when (badHuge) { is Err -> true; is Ok -> false })
+
+  val boundsOk = (when (okZero) { is Ok -> okZero.value == snowflakeZero(); is Err -> false }) &&
+    (when (okMax) { is Ok -> okMax.value == snowflake(0xFFFF_FFFF_FFFF_FFFFu64); is Err -> false })
+
+  rejOk && boundsOk
+}
+
+// ---- 2. Token Redaction, Intents, Permissions & Close Codes (`types.clvr`) ----------------
+
+law token_redaction_and_auth_header(): {
+  val rawSecret = "TEST_BOT_TOKEN_NOT_REAL_SuperSecret99"
+  val tok = botToken(rawSecret)
+  val redacted = tok.tokenRedact()
+  val shown = "$tok"
+  val hdr = tok.authHeader()
+  val emptyTok = botToken("")
+
+  !tok.isEmpty() &&
+    emptyTok.isEmpty() &&
+    redacted == "Bot [REDACTED]" &&
+    shown == "Bot [REDACTED]" &&
+    !lawBytesContains(redacted.utf8, b"SuperSecret") &&
+    !lawBytesContains(shown.utf8, b"SuperSecret") &&
+    lawBytesStartsWith(hdr.utf8, b"Bot ") &&
+    hdr == "Bot TEST_BOT_TOKEN_NOT_REAL_SuperSecret99"
+}
+
+law intents_presets_and_bitmask_checks(): {
+  hasIntent(INTENT_DEFAULT_BOT, INTENT_GUILDS) &&
+    hasIntent(INTENT_DEFAULT_BOT, INTENT_GUILD_MESSAGES) &&
+    hasIntent(INTENT_DEFAULT_BOT, INTENT_DIRECT_MESSAGES) &&
+    hasIntent(INTENT_DEFAULT_BOT, INTENT_MESSAGE_CONTENT) &&
+    hasIntent(INTENT_DEFAULT_BOT, INTENT_GUILDS | INTENT_GUILD_MESSAGES) &&
+    !hasIntent(INTENT_DEFAULT_BOT, INTENT_GUILD_MEMBERS) &&
+    !hasIntent(INTENT_DEFAULT_BOT, INTENT_GUILD_PRESENCES) &&
+    hasIntent(INTENT_NON_PRIVILEGED, INTENT_GUILDS) &&
+    hasIntent(INTENT_NON_PRIVILEGED, INTENT_GUILD_MESSAGE_REACTIONS) &&
+    !hasIntent(INTENT_NON_PRIVILEGED, INTENT_MESSAGE_CONTENT)
+}
+
+// Property: PERM_ADMINISTRATOR implies permHas(p, anyFlag) for every U64 flag bitmask.
+law permission_administrator_implies_all(basePerms: U64, anyFlag: U64): {
+  val adminPerms = permAdd(basePerms, PERM_ADMINISTRATOR)
+  permHas(adminPerms, anyFlag)
+}
+
+// Property: permAdd is idempotent and always grants the added flag.
+law permission_add_idempotent_and_grants(perms: U64, flag: U64): {
+  val p1 = permAdd(perms, flag)
+  val p2 = permAdd(p1, flag)
+  p1 == p2 && permHas(p1, flag)
+}
+
+// Property: permRemove clears a single permission bit when not administrator, and is idempotent.
+law permission_remove_clears_flag_when_not_admin(perms: U64, bitIdx: U8): {
+  val shift = (bitIdx % 64u8).toU64()
+  val flag = 1u64 << shift
+  val nonAdmin = permRemove(perms, PERM_ADMINISTRATOR)
+  val withFlag = permAdd(nonAdmin, flag)
+  val removed = permRemove(withFlag, flag)
+  val removedTwice = permRemove(removed, flag)
+  permHas(withFlag, flag) &&
+    !permHas(removed, flag) &&
+    removed == removedTwice
+}
+
+law gateway_close_code_classification(): {
+  val fatalsOk =
+    classifyGatewayCloseCode(GW_CLOSE_AUTHENTICATION_FAILED) == GatewayCloseAction.Fatal &&
+    classifyGatewayCloseCode(GW_CLOSE_INVALID_SHARD) == GatewayCloseAction.Fatal &&
+    classifyGatewayCloseCode(GW_CLOSE_SHARDING_REQUIRED) == GatewayCloseAction.Fatal &&
+    classifyGatewayCloseCode(GW_CLOSE_INVALID_API_VERSION) == GatewayCloseAction.Fatal &&
+    classifyGatewayCloseCode(GW_CLOSE_INVALID_INTENTS) == GatewayCloseAction.Fatal &&
+    classifyGatewayCloseCode(GW_CLOSE_DISALLOWED_INTENTS) == GatewayCloseAction.Fatal
+
+  val reidOk =
+    classifyGatewayCloseCode(1000u16) == GatewayCloseAction.Reidentify &&
+    classifyGatewayCloseCode(1001u16) == GatewayCloseAction.Reidentify &&
+    classifyGatewayCloseCode(GW_CLOSE_INVALID_SEQ) == GatewayCloseAction.Reidentify &&
+    classifyGatewayCloseCode(GW_CLOSE_SESSION_TIMED_OUT) == GatewayCloseAction.Reidentify
+
+  val resumeOk =
+    classifyGatewayCloseCode(GW_CLOSE_UNKNOWN_ERROR) == GatewayCloseAction.Resume &&
+    classifyGatewayCloseCode(GW_CLOSE_UNKNOWN_OPCODE) == GatewayCloseAction.Resume &&
+    classifyGatewayCloseCode(GW_CLOSE_DECODE_ERROR) == GatewayCloseAction.Resume &&
+    classifyGatewayCloseCode(GW_CLOSE_NOT_AUTHENTICATED) == GatewayCloseAction.Resume &&
+    classifyGatewayCloseCode(GW_CLOSE_ALREADY_AUTHENTICATED) == GatewayCloseAction.Resume &&
+    classifyGatewayCloseCode(GW_CLOSE_RATE_LIMITED) == GatewayCloseAction.Resume &&
+    classifyGatewayCloseCode(1006u16) == GatewayCloseAction.Resume
+
+  fatalsOk && reidOk && resumeOk
+}
+
+law types_interaction_response_kind_codes(): {
+  InteractionResponseKind.Pong.code() == INTERACTION_RESP_PONG &&
+    InteractionResponseKind.ChannelMessageWithSource.code() == INTERACTION_RESP_CHANNEL_MESSAGE &&
+    InteractionResponseKind.DeferredChannelMessageWithSource.code() == INTERACTION_RESP_DEFERRED_CHANNEL_MESSAGE &&
+    InteractionResponseKind.DeferredUpdateMessage.code() == INTERACTION_RESP_DEFERRED_UPDATE_MESSAGE &&
+    InteractionResponseKind.UpdateMessage.code() == INTERACTION_RESP_UPDATE_MESSAGE
+}
+
+// ---- 3. JSON Codecs (`json_codec.clvr`) ---------------------------------------------------
+
+law json_heartbeat_encode_decode(): {
+  val nullRaw = encodeHeartbeatJson(null)
+  val seqRaw = encodeHeartbeatJson(42u64)
+
+  val envNullRes = decodeGatewayEnvelope(nullRaw)
+  val okNull = when (envNullRes) {
+    is Ok -> {
+      val env = envNullRes.value.share()
+      env.op == OP_HEARTBEAT && env.seq == null && env.dataJson == "null"
+    }
+    is Err -> false
+  }
+  val envSeqRes = decodeGatewayEnvelope(seqRaw)
+  val okSeq = when (envSeqRes) {
+    is Ok -> {
+      val env = envSeqRes.value.share()
+      val dParsed = parseJson(env.dataJson)
+      val dOk = when (dParsed) {
+        is Ok -> {
+          val n = dParsed.value.asF64()
+          if (n != null) {
+            val nf: F64 = n
+            nf == 42.0f64
+          } else { false }
+        }
+        is Err -> false
+      }
+      env.op == OP_HEARTBEAT && env.seq == null && dOk
+    }
+    is Err -> false
+  }
+  okNull && okSeq
+}
+
+law json_identify_encode_with_and_without_presence(): {
+  val noPres: PresenceConfig? = null
+  val rawNoPres = encodeIdentifyJson("tok-a", INTENT_DEFAULT_BOT, "windows", "clever-discord", noPres)
+  val envNoRes = decodeGatewayEnvelope(rawNoPres)
+  val okNoPres = when (envNoRes) {
+    is Ok -> {
+      val env = envNoRes.value.share()
+      val dRes = parseJson(env.dataJson)
+      when (dRes) {
+        is Ok -> {
+          val d = dRes.value.share()
+          val props = d.get("properties")
+          val propsOk = if (props != null) {
+            val po: JsonValue = props
+            optStrEq(jsonGetStr(po, "os"), "windows") &&
+              optStrEq(jsonGetStr(po, "browser"), "clever-discord") &&
+              optStrEq(jsonGetStr(po, "device"), "clever-discord")
+          } else { false }
+          env.op == OP_IDENTIFY &&
+            optStrEq(jsonGetStr(d, "token"), "tok-a") &&
+            optU64Eq(jsonGetU64(d, "intents"), INTENT_DEFAULT_BOT) &&
+            propsOk &&
+            d.get("presence") == null
+        }
+        is Err -> false
+      }
+    }
+    is Err -> false
+  }
+
+  val withPres: PresenceConfig? = presencePlaying("CleverLang")
+  val rawWithPres = encodeIdentifyJson("tok-b", INTENT_NON_PRIVILEGED, "linux", "clever-discord", withPres)
+  val envYesRes = decodeGatewayEnvelope(rawWithPres)
+  val okWithPres = when (envYesRes) {
+    is Ok -> {
+      val env = envYesRes.value.share()
+      val dRes = parseJson(env.dataJson)
+      when (dRes) {
+        is Ok -> {
+          val d = dRes.value.share()
+          val pNode = d.get("presence")
+          val pOk = if (pNode != null) {
+            val po: JsonValue = pNode
+            val acts = po.get("activities")
+            val act0 = if (acts != null) {
+              val aa: JsonValue = acts
+              lawJsonArrItemAt(aa, 0u64)
+            } else { null }
+            val actOk = if (act0 != null) {
+              val a0: JsonValue = act0
+              optStrEq(jsonGetStr(a0, "name"), "CleverLang") &&
+                optU64Eq(jsonGetU64(a0, "type"), ACTIVITY_PLAYING)
+            } else { false }
+            optStrEq(jsonGetStr(po, "status"), "online") &&
+              optBoolEq(jsonGetBool(po, "afk"), false) &&
+              actOk
+          } else { false }
+          env.op == OP_IDENTIFY &&
+            optStrEq(jsonGetStr(d, "token"), "tok-b") &&
+            optU64Eq(jsonGetU64(d, "intents"), INTENT_NON_PRIVILEGED) &&
+            pOk
+        }
+        is Err -> false
+      }
+    }
+    is Err -> false
+  }
+
+  okNoPres && okWithPres
+}
+
+law json_resume_and_presence_update_encode(): {
+  val resumeRaw = encodeResumeJson("tok-r", "sess-77", 123u64)
+  val resEnv = decodeGatewayEnvelope(resumeRaw)
+  val resumeOk = when (resEnv) {
+    is Ok -> {
+      val env = resEnv.value.share()
+      val dRes = parseJson(env.dataJson)
+      when (dRes) {
+        is Ok -> {
+          val d = dRes.value.share()
+          env.op == OP_RESUME &&
+            optStrEq(jsonGetStr(d, "token"), "tok-r") &&
+            optStrEq(jsonGetStr(d, "session_id"), "sess-77") &&
+            optU64Eq(jsonGetU64(d, "seq"), 123u64)
+        }
+        is Err -> false
+      }
+    }
+    is Err -> false
+  }
+
+  val customRaw = encodePresenceUpdateJson(presenceCustom("building bots"))
+  val cusEnv = decodeGatewayEnvelope(customRaw)
+  val customOk = when (cusEnv) {
+    is Ok -> {
+      val env = cusEnv.value.share()
+      val dRes = parseJson(env.dataJson)
+      when (dRes) {
+        is Ok -> {
+          val d = dRes.value.share()
+          val acts = d.get("activities")
+          val act0 = if (acts != null) {
+            val aa: JsonValue = acts
+            lawJsonArrItemAt(aa, 0u64)
+          } else { null }
+          val actOk = if (act0 != null) {
+            val a0: JsonValue = act0
+            optStrEq(jsonGetStr(a0, "name"), "building bots") &&
+              optStrEq(jsonGetStr(a0, "state"), "building bots") &&
+              optU64Eq(jsonGetU64(a0, "type"), ACTIVITY_CUSTOM)
+          } else { false }
+          env.op == OP_PRESENCE_UPDATE &&
+            optStrEq(jsonGetStr(d, "status"), "online") &&
+            optBoolEq(jsonGetBool(d, "afk"), false) &&
+            actOk
+        }
+        is Err -> false
+      }
+    }
+    is Err -> false
+  }
+
+  resumeOk && customOk
+}
+
+law json_hello_and_invalid_session_decode(): {
+  val rOk = decodeHelloIntervalMs("{\"heartbeat_interval\":41250}")
+  val rZero = decodeHelloIntervalMs("{\"heartbeat_interval\":0}")
+  val rMissing = decodeHelloIntervalMs("{}")
+  val rBad = decodeHelloIntervalMs("{oops")
+
+  val ok41250 = when (rOk) { is Ok -> rOk.value == 41250u64; is Err -> false }
+  val rejZero = when (rZero) { is Err -> true; is Ok -> false }
+  val rejMissing = when (rMissing) { is Err -> true; is Ok -> false }
+  val rejBadJson = when (rBad) { is Err -> true; is Ok -> false }
+
+  ok41250 &&
+    rejZero &&
+    rejMissing &&
+    rejBadJson &&
+    decodeInvalidSessionResumable("true") &&
+    !decodeInvalidSessionResumable("false") &&
+    !decodeInvalidSessionResumable("null") &&
+    !decodeInvalidSessionResumable("not-json")
+}
+
+law json_dispatch_ready_and_resumed_decode(): {
+  val readyDataJson = "{\"v\":10,\"user\":{\"id\":\"175928847299117063\",\"username\":\"botname\",\"discriminator\":\"0\",\"global_name\":\"Bot Display\",\"bot\":true,\"avatar\":\"a_123\"},\"session_id\":\"sess-ready-1\",\"resume_gateway_url\":\"wss://us-east1.discord.gg\",\"guilds\":[{\"id\":\"10\"},{\"id\":\"20\"},{\"id\":\"30\"}]}"
+
+  val rdRes = decodeReadyData(readyDataJson)
+  val directOk = when (rdRes) {
+    is Ok -> {
+      val rd = rdRes.value.share()
+      rd.v == 10u64 &&
+        rd.user.id == snowflake(175928847299117063u64) &&
+        rd.user.username == "botname" &&
+        rd.user.displayName() == "Bot Display" &&
+        rd.user.bot &&
+        rd.sessionId == "sess-ready-1" &&
+        rd.resumeGatewayUrl == "wss://us-east1.discord.gg" &&
+        rd.guildCount == 3u64
+    }
+    is Err -> false
+  }
+
+  val dispReady = decodeDispatchEvent("READY", readyDataJson)
+  val dispatchReadyOk = when (dispReady) {
+    is Ok -> {
+      val ev = dispReady.value.share()
+      when (ev) {
+        is GatewayEvent.Ready ->
+          ev.ready.sessionId == "sess-ready-1" &&
+            ev.ready.resumeGatewayUrl == "wss://us-east1.discord.gg" &&
+            ev.ready.guildCount == 3u64
+        else -> false
+      }
+    }
+    is Err -> false
+  }
+
+  val dispResumed = decodeDispatchEvent("RESUMED", "{}")
+  val dispatchResumedOk = when (dispResumed) {
+    is Ok -> dispResumed.value == GatewayEvent.Resumed
+    is Err -> false
+  }
+
+  val badReadyRes = decodeReadyData("{\"v\":10,\"session_id\":\"only-sess\"}")
+  val badReady = when (badReadyRes) { is Err -> true; is Ok -> false }
+
+  directOk && dispatchReadyOk && dispatchResumedOk && badReady
+}
+
+law json_dispatch_message_create_and_update_decode(): {
+  val msgJson = "{\"id\":\"9001\",\"channel_id\":\"8002\",\"guild_id\":\"7003\",\"author\":{\"id\":\"6004\",\"username\":\"alice\",\"discriminator\":\"0\",\"global_name\":\"\",\"bot\":false,\"avatar\":\"\"},\"content\":\"hello discord\",\"timestamp\":\"2026-01-01T00:00:00Z\",\"tts\":false,\"mention_everyone\":true,\"embeds\":[{\"title\":\"Card\",\"color\":5793266}],\"attachments\":[{\"id\":\"5005\",\"filename\":\"log.txt\",\"content_type\":\"text/plain\",\"size\":128,\"url\":\"https://cdn.discordapp.com/log.txt\"}],\"message_reference\":{\"message_id\":\"4004\"}}"
+  val rCreate = decodeDispatchEvent("MESSAGE_CREATE", msgJson)
+  val createOk = when (rCreate) {
+    is Ok -> {
+      val ev = rCreate.value.share()
+      when (ev) {
+        is GatewayEvent.MessageCreate -> {
+          val m = ev.message.share()
+          m.id == snowflake(9001u64) &&
+            m.channelId == snowflake(8002u64) &&
+            m.guildId == snowflake(7003u64) &&
+            m.author.id == snowflake(6004u64) &&
+            m.author.displayName() == "alice" &&
+            m.content == "hello discord" &&
+            m.mentionEveryone &&
+            m.embeds.len == 1u64 &&
+            m.embeds[0u64].title == "Card" &&
+            m.embeds[0u64].color == 5793266u32 &&
+            m.attachments.len == 1u64 &&
+            m.attachments[0u64].filename == "log.txt" &&
+            m.attachments[0u64].size == 128u64 &&
+            m.referencedMessageId == snowflake(4004u64)
+        }
+        else -> false
+      }
+    }
+    is Err -> false
+  }
+
+  val rUpdate = decodeDispatchEvent("MESSAGE_UPDATE", msgJson)
+  val updateOk = when (rUpdate) {
+    is Ok -> {
+      val ev = rUpdate.value.share()
+      when (ev) {
+        is GatewayEvent.MessageUpdate ->
+          ev.message.id == snowflake(9001u64) && ev.message.content == "hello discord"
+        else -> false
+      }
+    }
+    is Err -> false
+  }
+
+  createOk && updateOk
+}
+
+law json_dispatch_message_delete_guild_and_raw_decode(): {
+  val rDel = decodeDispatchEvent("MESSAGE_DELETE", "{\"id\":\"9001\",\"channel_id\":\"8002\",\"guild_id\":\"7003\"}")
+  val delOk = when (rDel) {
+    is Ok -> rDel.value == GatewayEvent.MessageDelete(snowflake(9001u64), snowflake(8002u64), snowflake(7003u64))
+    is Err -> false
+  }
+
+  val rGuild = decodeDispatchEvent("GUILD_CREATE", "{\"id\":\"7003\",\"name\":\"Clever HQ\",\"icon\":\"ic1\",\"owner_id\":\"6004\",\"member_count\":42}")
+  val guildOk = when (rGuild) {
+    is Ok -> {
+      val ev = rGuild.value.share()
+      when (ev) {
+        is GatewayEvent.GuildCreate -> {
+          val g = ev.guild.share()
+          g.id == snowflake(7003u64) &&
+            g.name == "Clever HQ" &&
+            g.ownerId == snowflake(6004u64) &&
+            g.memberCount == 42u64
+        }
+        else -> false
+      }
+    }
+    is Err -> false
+  }
+
+  val rRaw = decodeDispatchEvent("TYPING_START", "{\"channel_id\":\"8002\"}")
+  val rawOk = when (rRaw) {
+    is Ok -> rRaw.value == GatewayEvent.RawDispatch("TYPING_START", "{\"channel_id\":\"8002\"}")
+    is Err -> false
+  }
+
+  delOk && guildOk && rawOk
+}
+
+law json_channel_and_guild_decoders(): {
+  val chRes = decodeChannelJson("{\"id\":\"8002\",\"type\":0,\"guild_id\":\"7003\",\"name\":\"general\",\"topic\":\"chat\"}")
+  val chOk = when (chRes) {
+    is Ok -> {
+      val c = chRes.value.share()
+      c.id == snowflake(8002u64) &&
+        c.kind == CHANNEL_GUILD_TEXT &&
+        c.guildId == snowflake(7003u64) &&
+        c.name == "general" &&
+        c.topic == "chat"
+    }
+    is Err -> false
+  }
+  val gApproxRes = decodeGuildJson("{\"id\":\"7003\",\"name\":\"Approx\",\"approximate_member_count\":99}")
+  val gApproxOk = when (gApproxRes) {
+    is Ok -> gApproxRes.value.memberCount == 99u64 && gApproxRes.value.name == "Approx"
+    is Err -> false
+  }
+  val chBad = decodeChannelJson("{\"name\":\"no-id\"}")
+  val chBadOk = when (chBad) { is Err -> true; is Ok -> false }
+
+  chOk && gApproxOk && chBadOk
+}
+
+law json_dispatch_interaction_options_decode(): {
+  val guildInterJson = "{\"id\":\"111\",\"application_id\":\"222\",\"type\":2,\"token\":\"int-tok\",\"guild_id\":\"333\",\"channel_id\":\"444\",\"member\":{\"user\":{\"id\":\"555\",\"username\":\"bob\",\"discriminator\":\"0\",\"global_name\":\"Bob\",\"bot\":false,\"avatar\":\"\"}},\"data\":{\"name\":\"search\",\"options\":[{\"name\":\"query\",\"type\":3,\"value\":\"cleverlang\"},{\"name\":\"limit\",\"type\":4,\"value\":-15},{\"name\":\"exact\",\"type\":5,\"value\":true}]}}"
+
+  val rGuild = decodeDispatchEvent("INTERACTION_CREATE", guildInterJson)
+  val guildOk = when (rGuild) {
+    is Ok -> {
+      val ev = rGuild.value.share()
+      when (ev) {
+        is GatewayEvent.InteractionCreate -> {
+          val inter = ev.interaction.share()
+          inter.id == snowflake(111u64) &&
+            inter.applicationId == snowflake(222u64) &&
+            inter.kind == INTERACTION_APPLICATION_COMMAND &&
+            inter.token == "int-tok" &&
+            inter.user.username == "bob" &&
+            inter.commandName == "search" &&
+            optStrEq(inter.optionStr("query"), "cleverlang") &&
+            optI64Eq(inter.optionInt("limit"), -15i64) &&
+            optBoolEq(inter.optionBool("exact"), true) &&
+            inter.optionInt("query") == null &&
+            inter.optionStr("limit") == null &&
+            inter.optionStr("missing") == null
+        }
+        else -> false
+      }
+    }
+    is Err -> false
+  }
+
+  val dmInterJson = "{\"id\":\"112\",\"application_id\":\"222\",\"type\":3,\"token\":\"dm-tok\",\"channel_id\":\"445\",\"user\":{\"id\":\"556\",\"username\":\"carol\",\"discriminator\":\"0\",\"global_name\":\"\",\"bot\":false,\"avatar\":\"\"},\"data\":{\"custom_id\":\"btn_confirm\"}}"
+  val rDm = decodeInteractionJson(dmInterJson)
+  val dmOk = when (rDm) {
+    is Ok -> {
+      val inter = rDm.value.share()
+      inter.kind == INTERACTION_MESSAGE_COMPONENT &&
+        inter.user.username == "carol" &&
+        inter.customId == "btn_confirm"
+    }
+    is Err -> false
+  }
+
+  guildOk && dmOk
+}
+
+law json_create_message_plain_embed_and_reply_encode(): {
+  val plainParams = newMessageBuilder().content("Hello world").build()
+  val plainJson = encodeCreateMessageJson(plainParams)
+  val rPlain = parseJson(plainJson)
+  val plainOk = when (rPlain) {
+    is Ok -> {
+      val root = rPlain.value.share()
+      optStrEq(jsonGetStr(root, "content"), "Hello world") &&
+        root.get("tts") == null &&
+        root.get("embeds") == null &&
+        root.get("message_reference") == null
+    }
+    is Err -> false
+  }
+
+  val origEmbed = embed()
+    .withTitle("Deploy Status")
+    .withDescription("All checks green")
+    .withUrl("https://example.com/deploy")
+    .withColor(0x5865F2u32)
+    .withTimestamp("2026-12-27T12:00:00Z")
+    .withFooter("clever-discord", "https://example.com/foot.png")
+    .withAuthor("CI Bot", "https://example.com/ci", "https://example.com/ci.png")
+    .addField("Branch", "main", true)
+    .addField("Laws", "100% pass", false)
+
+  val richParams = newMessageBuilder()
+    .content("Build finished")
+    .tts(true)
+    .embed(origEmbed.share())
+    .replyTo(snowflake(175928847299117063u64))
+    .build()
+
+  val richJson = encodeCreateMessageJson(richParams)
+  val rRich = parseJson(richJson)
+  val richOk = when (rRich) {
+    is Ok -> {
+      val root = rRich.value.share()
+      val ref = root.get("message_reference")
+      val refOk = if (ref != null) {
+        val ro: JsonValue = ref
+        optStrEq(jsonGetStr(ro, "message_id"), "175928847299117063")
+      } else { false }
+      val embArr = root.get("embeds")
+      val emb0 = if (embArr != null) {
+        val ea: JsonValue = embArr
+        lawJsonArrItemAt(ea, 0u64)
+      } else { null }
+      val embOk = if (emb0 != null) {
+        val e0: JsonValue = emb0
+        decodeEmbed(e0) == origEmbed
+      } else { false }
+      optStrEq(jsonGetStr(root, "content"), "Build finished") &&
+        optBoolEq(jsonGetBool(root, "tts"), true) &&
+        refOk &&
+        embOk
+    }
+    is Err -> false
+  }
+
+  plainOk && richOk
+}
+
+law json_interaction_response_encode(): {
+  val pongRaw = encodeInteractionResponseJson(pongResponse())
+  val rPong = parseJson(pongRaw)
+  val pongOk = when (rPong) {
+    is Ok -> {
+      val root = rPong.value.share()
+      optU64Eq(jsonGetU64(root, "type"), INTERACTION_RESP_PONG) && root.get("data") == null
+    }
+    is Err -> false
+  }
+
+  val ephEmbed = embed().withTitle("Secret").withDescription("Only you see this")
+  val ephRaw = encodeInteractionResponseJson(replyEmbedEphemeral(ephEmbed.share()))
+  val rEph = parseJson(ephRaw)
+  val ephOk = when (rEph) {
+    is Ok -> {
+      val root = rEph.value.share()
+      val dataNode = root.get("data")
+      if (dataNode != null) {
+        val d: JsonValue = dataNode
+        val embArr = d.get("embeds")
+        val emb0 = if (embArr != null) {
+          val ea: JsonValue = embArr
+          lawJsonArrItemAt(ea, 0u64)
+        } else { null }
+        val embMatch = if (emb0 != null) {
+          val e0: JsonValue = emb0
+          decodeEmbed(e0) == ephEmbed
+        } else { false }
+        optU64Eq(jsonGetU64(root, "type"), INTERACTION_RESP_CHANNEL_MESSAGE) &&
+          optU64Eq(jsonGetU64(d, "flags"), 64u64) &&
+          embMatch
+      } else { false }
+    }
+    is Err -> false
+  }
+
+  val ephTextRaw = encodeInteractionResponseJson(replyEphemeral("shh"))
+  val rEphText = parseJson(ephTextRaw)
+  val ephTextOk = when (rEphText) {
+    is Ok -> {
+      val root = rEphText.value.share()
+      val dNode = root.get("data")
+      if (dNode != null) {
+        val d: JsonValue = dNode
+        optU64Eq(jsonGetU64(root, "type"), INTERACTION_RESP_CHANNEL_MESSAGE) &&
+          optStrEq(jsonGetStr(d, "content"), "shh") &&
+          optU64Eq(jsonGetU64(d, "flags"), 64u64)
+      } else { false }
+    }
+    is Err -> false
+  }
+
+  val deferRaw = encodeInteractionResponseJson(deferReply(true))
+  val rDefer = parseJson(deferRaw)
+  val deferOk = when (rDefer) {
+    is Ok -> {
+      val root = rDefer.value.share()
+      val dNode = root.get("data")
+      if (dNode != null) {
+        val d: JsonValue = dNode
+        optU64Eq(jsonGetU64(root, "type"), INTERACTION_RESP_DEFERRED_CHANNEL_MESSAGE) &&
+          optU64Eq(jsonGetU64(d, "flags"), 64u64)
+      } else { false }
+    }
+    is Err -> false
+  }
+
+  pongOk && ephOk && ephTextOk && deferOk
+}
+
+law json_slash_command_encode(): {
+  val cmd = slashCommand("ask", "Ask a question")
+    .stringOption("prompt", "Question text", true)
+    .intOption("tokens", "Max tokens", false)
+    .boolOption("private", "Ephemeral reply", false)
+  val cmdRaw = encodeSlashCommandJson(cmd)
+  val rCmd = parseJson(cmdRaw)
+  when (rCmd) {
+    is Ok -> {
+      val root = rCmd.value.share()
+      val optsNode = root.get("options")
+      if (optsNode != null) {
+        val opts: JsonValue = optsNode
+        val o0 = lawJsonArrItemAt(opts, 0u64)
+        val o1 = lawJsonArrItemAt(opts, 1u64)
+        val o2 = lawJsonArrItemAt(opts, 2u64)
+        val o0Ok = if (o0 != null) {
+          val v: JsonValue = o0
+          optStrEq(jsonGetStr(v, "name"), "prompt") &&
+            optU64Eq(jsonGetU64(v, "type"), OPT_STRING) &&
+            optBoolEq(jsonGetBool(v, "required"), true)
+        } else { false }
+        val o1Ok = if (o1 != null) {
+          val v: JsonValue = o1
+          optStrEq(jsonGetStr(v, "name"), "tokens") &&
+            optU64Eq(jsonGetU64(v, "type"), OPT_INTEGER) &&
+            optBoolEq(jsonGetBool(v, "required"), false)
+        } else { false }
+        val o2Ok = if (o2 != null) {
+          val v: JsonValue = o2
+          optStrEq(jsonGetStr(v, "name"), "private") &&
+            optU64Eq(jsonGetU64(v, "type"), OPT_BOOLEAN) &&
+            optBoolEq(jsonGetBool(v, "required"), false)
+        } else { false }
+        optStrEq(jsonGetStr(root, "name"), "ask") &&
+          optStrEq(jsonGetStr(root, "description"), "Ask a question") &&
+          optU64Eq(jsonGetU64(root, "type"), 1u64) &&
+          opts.size() == 3u64 &&
+          o0Ok && o1Ok && o2Ok
+      } else { false }
+    }
+    is Err -> false
+  }
+}
+
+law json_gateway_bot_url_and_429_retry_decode(): {
+  val rUrl = decodeGatewayBotUrl("{\"url\":\"wss://gateway.discord.gg\",\"shards\":1}")
+  val rEmpty = decodeGatewayBotUrl("{\"url\":\"\"}")
+  val rMissing = decodeGatewayBotUrl("{\"shards\":1}")
+
+  val urlOk = when (rUrl) { is Ok -> rUrl.value == "wss://gateway.discord.gg"; is Err -> false }
+  val urlBadEmpty = when (rEmpty) { is Err -> true; is Ok -> false }
+  val urlBadMissing = when (rMissing) { is Err -> true; is Ok -> false }
+
+  urlOk &&
+    urlBadEmpty &&
+    urlBadMissing &&
+    optU64Eq(decodeRateLimit429RetryMs("{\"retry_after\":1.25,\"global\":false}"), 1250u64) &&
+    optU64Eq(decodeRateLimit429RetryMs("{\"retry_after\":0.0001}"), 1u64) &&
+    optU64Eq(decodeRateLimit429RetryMs("{\"retry_after\":\"2.5\"}"), 2500u64) &&
+    decodeRateLimit429RetryMs("{\"retry_after\":-1.0}") == null &&
+    decodeRateLimit429RetryMs("{}") == null &&
+    decodeRateLimit429RetryMs("invalid") == null
+}
+
+law json_escaping_and_unicode_emoji_roundtrip(): {
+  val text = "Line1 \"quoted\" \\ backslash\nLine2\tTab 日本語 🔥🚀✨"
+  val raw = encodeCreateMessageJson(newMessageBuilder().content(text).build())
+  val rCreate = parseJson(raw)
+  val createOk = when (rCreate) {
+    is Ok -> optStrEq(jsonGetStr(rCreate.value, "content"), text)
+    is Err -> false
+  }
+  val editRaw = encodeEditMessageJson(text, Buf<Embed>())
+  val rEdit = parseJson(editRaw)
+  val editOk = when (rEdit) {
+    is Ok -> optStrEq(jsonGetStr(rEdit.value, "content"), text)
+    is Err -> false
+  }
+  createOk && editOk
+}
+
+// ---- 4. Rate Limiter (`ratelimit.clvr`) ---------------------------------------------------
+
+law ratelimit_normalize_route_major_and_minor_params(): {
+  normalizeDiscordRoute("post", "/channels/123456789012345678/messages?limit=50") ==
+    "POST /channels/123456789012345678/messages" &&
+  normalizeDiscordRoute("DELETE", "/channels/11111/messages/222222222222222222") ==
+    "DELETE /channels/11111/messages/:id" &&
+  normalizeDiscordRoute("GET", "/guilds/99999/members/88888") ==
+    "GET /guilds/99999/members/:id" &&
+  normalizeDiscordRoute("POST", "/webhooks/77777/tok_AbC123/messages/66666#frag") ==
+    "POST /webhooks/77777/tok_AbC123/messages/:id" &&
+  normalizeDiscordRoute("GET", "/users/555555555555555555") ==
+    "GET /users/:id" &&
+  normalizeDiscordRoute("GET", "/") == "GET /"
+}
+
+law ratelimit_parse_seconds_to_ms_ceiling(): {
+  parseSecondsToMs("0") == 0u64 &&
+    parseSecondsToMs("0.000") == 0u64 &&
+    parseSecondsToMs("1") == 1000u64 &&
+    parseSecondsToMs("1.25") == 1250u64 &&
+    parseSecondsToMs("0.0001") == 1u64 &&
+    parseSecondsToMs("1.0001") == 1001u64 &&
+    parseSecondsToMs(" 2.5005 ") == 2501u64 &&
+    parseSecondsToMs("1e-4") == 1u64 &&
+    parseSecondsToMs("") == 0u64 &&
+    parseSecondsToMs("-1.25") == 0u64 &&
+    parseSecondsToMs("not-a-number") == 0u64
+}
+
+// Property: exact millisecond formatting roundtrips through parseSecondsToMs and preserves order.
+law ratelimit_parse_seconds_roundtrip_and_monotonic(a: U16, b: U16): {
+  val msA = a.toU64()
+  val msB = b.toU64()
+  val parsedA = parseSecondsToMs(lawFormatMsAsSeconds(msA))
+  val parsedB = parseSecondsToMs(lawFormatMsAsSeconds(msB))
+  parsedA == msA &&
+    parsedB == msB &&
+    (!(msA <= msB) || parsedA <= parsedB)
+}
+
+law ratelimit_per_bucket_exhaustion_and_reset(): {
+  var store = newRateLimitStore()
+  val route = "POST /channels/100/messages"
+  val d0 = store.checkWaitMs(route, 1000u64)
+
+  val hdrs = RateLimitHeaders("bkt-A", 5u64, 1u64, 2000u64, false, 0u64)
+  store.updateFromHeaders(route, hdrs, 1000u64)
+  val d1 = store.checkWaitMs(route, 1000u64)
+  store.recordRequest(route, 1000u64)
+
+  // Remaining is now 0 until resetAtMs = 3000.
+  val dBlockedMid = store.checkWaitMs(route, 1500u64)
+  val dBlockedEdge = store.checkWaitMs(route, 2999u64)
+  val dCleared = store.checkWaitMs(route, 3000u64)
+
+  d0.waitMs == 0u64 &&
+    d1.waitMs == 0u64 &&
+    dBlockedMid == RateLimitDecision(1500u64, false, "bkt-A") &&
+    dBlockedEdge == RateLimitDecision(1u64, false, "bkt-A") &&
+    dCleared.waitMs == 0u64 &&
+    !dCleared.isGlobal
+}
+
+law ratelimit_shared_bucket_across_routes(): {
+  var store = newRateLimitStore()
+  val r1 = "POST /channels/10/messages"
+  val r2 = "DELETE /channels/10/messages/:id"
+  val r3 = "GET /users/@me"
+
+  val h = RateLimitHeaders("shared-bkt", 2u64, 1u64, 5000u64, false, 0u64)
+  store.updateFromHeaders(r1, h, 1000u64)
+  store.updateFromHeaders(r2, h, 1000u64)
+
+  // Exhaust shared bucket via r1 -> r2 must also wait while unrelated r3 proceeds.
+  store.recordRequest(r1, 1000u64)
+  val w1 = store.checkWaitMs(r1, 1200u64)
+  val w2 = store.checkWaitMs(r2, 1200u64)
+  val w3 = store.checkWaitMs(r3, 1200u64)
+
+  w1 == RateLimitDecision(4800u64, false, "shared-bkt") &&
+    w2 == RateLimitDecision(4800u64, false, "shared-bkt") &&
+    w3.waitMs == 0u64
+}
+
+law ratelimit_429_per_route_vs_global(): {
+  var store = newRateLimitStore()
+  val r1 = "POST /channels/42/messages"
+  val r2 = "GET /guilds/99"
+
+  // Per-route 429 blocks only r1.
+  store.record429(r1, 3000u64, false, 1000u64)
+  val a1 = store.checkWaitMs(r1, 1500u64)
+  val a2 = store.checkWaitMs(r2, 1500u64)
+
+  // Global 429 blocks ALL routes until 1500 + 5000 = 6500.
+  store.record429(r1, 5000u64, true, 1500u64)
+  val b1 = store.checkWaitMs(r1, 2000u64)
+  val b2 = store.checkWaitMs(r2, 2000u64)
+  val c1 = store.checkWaitMs(r1, 6500u64)
+  val c2 = store.checkWaitMs(r2, 6500u64)
+
+  a1.waitMs == 2500u64 && !a1.isGlobal &&
+    a2.waitMs == 0u64 &&
+    b1.waitMs == 4500u64 && b1.isGlobal &&
+    b2.waitMs == 4500u64 && b2.isGlobal &&
+    c1.waitMs == 0u64 && !c1.isGlobal &&
+    c2.waitMs == 0u64 && !c2.isGlobal
+}
+
+law ratelimit_global_50_req_per_sec_window(): {
+  var store = newRateLimitStore()
+  var allFirst50Allowed = true
+  for (i in 0u64 until DISCORD_GLOBAL_LIMIT) {
+    val route = "GET /channels/$i"
+    val t = 10000u64 + i * 10u64
+    val d = store.checkWaitMs(route, t)
+    if (d.waitMs != 0u64) {
+      allFirst50Allowed = false
+    }
+    store.recordRequest(route, t)
+  }
+
+  // 51st request within the same 1000ms window (window started at 10000) must wait until 11000.
+  val at500 = store.checkWaitMs("GET /users/@me", 10500u64)
+  val at999 = store.checkWaitMs("GET /users/@me", 10999u64)
+  // At 11000 (1000ms elapsed), global window resets cleanly.
+  val at1000 = store.checkWaitMs("GET /users/@me", 11000u64)
+
+  allFirst50Allowed &&
+    at500.waitMs == 500u64 && at500.isGlobal &&
+    at999.waitMs == 1u64 && at999.isGlobal &&
+    at1000.waitMs == 0u64 && !at1000.isGlobal
+}
+
+// ---- 5. Anchors & `tls13_p384` Cert Parsing (`anchors.clvr`, `vendor/tls13_p384`) ---------
+
+law anchors_we1_we2_we6_cert_parse_and_key_algs(): {
+  val we1 = anchorWe1Der()
+  val we2 = anchorWe2Der()
+  val we6 = anchorWe6Der()
+
+  val c1 = certParse(we1, 0u64, we1.len)
+  val c2 = certParse(we2, 0u64, we2.len)
+  val c6 = certParse(we6, 0u64, we6.len)
+
+  // Truncated DER must fail certParse cleanly.
+  val badTrunc = certParse(we6, 0u64, we6.len - 10u64)
+
+  c1.ok && c1.keyAlg == KEY_P256 && c1.tbsLen > 0u64 && c1.subjectLen > 0u64 && c1.notAfter > c1.notBefore &&
+    c2.ok && c2.keyAlg == KEY_P256 && c2.tbsLen > 0u64 && c2.subjectLen > 0u64 && c2.notAfter > c2.notBefore &&
+    c6.ok && c6.keyAlg == KEY_P384 && c6.tbsLen > 0u64 && c6.subjectLen > 0u64 && c6.notAfter > c6.notBefore &&
+    !badTrunc.ok
+}
+
+law anchors_bundle_sizes_and_algorithms(): {
+  val defAnchors = defaultDiscordAnchors()
+  val gwAnchors = gatewayDiscordAnchors()
+  val allAnchors = allDiscordAnchors()
+
+  var defAllOk = defAnchors.len == 3u64
+  for (i in 0u64 until defAnchors.len) {
+    val d = defAnchors[i].share()
+    if (!certParse(d, 0u64, d.len).ok) { defAllOk = false }
+  }
+  val defFirstIsP384 = if (defAnchors.len > 0u64) {
+    val d0 = defAnchors[0u64].share()
+    certParse(d0, 0u64, d0.len).keyAlg == KEY_P384
+  } else { false }
+
+  var gwAllP256 = gwAnchors.len == 2u64
+  for (i in 0u64 until gwAnchors.len) {
+    val d = gwAnchors[i].share()
+    val c = certParse(d, 0u64, d.len)
+    if (!c.ok || c.keyAlg != KEY_P256) { gwAllP256 = false }
+  }
+
+  defAllOk && defFirstIsP384 && gwAllP256 && allAnchors.len == 3u64
+}
+
+law anchors_tls13_p384_client_init_accepts_we6_and_we1(): {
+  var st = Bytes.zeros(tls13_state_size())
+  var wk = Bytes.zeros(tls13_work_size())
+  var ks: Array<Secret<U8>, 3072> = [0u8; 3072]
+  var ent = Bytes.zeros(tls13_entropy_size())
+  for (i in 0u64 until ent.len) { ent[i] = ((i * 37u64 + 13u64) & 0xFFu64).truncU8() }
+
+  val rcWe6 = tls13_client_new(st, wk, ks, ent, b"discord.com", anchorWe6Der(), 1u64, 1u64, 0u64)
+  val rcWe1 = tls13_client_new(st, wk, ks, ent, b"gateway.discord.gg", anchorWe1Der(), 1u64, 1u64, 0u64)
+  val rcBad = tls13_client_new(st, wk, ks, ent, b"discord.com", b"\x30\x03\x01\x02\x03", 1u64, 1u64, 0u64)
+
+  rcWe6 == 0u64 && rcWe1 == 0u64 && rcBad != 0u64
+}
+
+// ---- 6. REST HTTP/1.1, Multipart, URL & Ed25519 (`rest.clvr`) -----------------------------
+
+law rest_parse_http_url_valid_and_invalid(): {
+  val baseConst = DISCORD_API_BASE_URL
+  val rDiscord = parseHttpUrl(baseConst)
+  val rLocal = parseHttpUrl("http://127.0.0.1:8080/test?a=1")
+  val rIpv6 = parseHttpUrl("https://[::1]:8443/v1#ignored")
+  val rDef = parseHttpUrl("http://example.com")
+
+  val okDiscord = when (rDiscord) {
+    is Ok -> rDiscord.value == ParsedUrl(true, "discord.com", 443u64, "/api/v10")
+    is Err -> false
+  }
+  val okLocal = when (rLocal) {
+    is Ok -> rLocal.value == ParsedUrl(false, "127.0.0.1", 8080u64, "/test?a=1")
+    is Err -> false
+  }
+  val okIpv6 = when (rIpv6) {
+    is Ok -> rIpv6.value == ParsedUrl(true, "::1", 8443u64, "/v1")
+    is Err -> false
+  }
+  val okDefaultPath = when (rDef) {
+    is Ok -> rDef.value == ParsedUrl(false, "example.com", 80u64, "/")
+    is Err -> false
+  }
+
+  val rFtp = parseHttpUrl("ftp://discord.com/file")
+  val rWss = parseHttpUrl("wss://gateway.discord.gg/?v=10")
+  val rNoHost = parseHttpUrl("https:///nohost")
+  val rPort0 = parseHttpUrl("http://localhost:0/x")
+  val rPortHi = parseHttpUrl("http://localhost:70000/x")
+  val rSpace = parseHttpUrl("http://bad host/x")
+
+  val rejOk = (when (rFtp) { is Err -> true; is Ok -> false }) &&
+    (when (rWss) { is Err -> true; is Ok -> false }) &&
+    (when (rNoHost) { is Err -> true; is Ok -> false }) &&
+    (when (rPort0) { is Err -> true; is Ok -> false }) &&
+    (when (rPortHi) { is Err -> true; is Ok -> false }) &&
+    (when (rSpace) { is Err -> true; is Ok -> false })
+
+  okDiscord && okLocal && okIpv6 && okDefaultPath && rejOk
+}
+
+law rest_encode_http_request_framing(): {
+  var hdrs = Buf<HttpHeader>()
+  hdrs.push(HttpHeader("Host", "should-be-ignored"))
+  hdrs.push(HttpHeader("Authorization", "Bot tok123"))
+  hdrs.push(HttpHeader("Content-Type", "application/json"))
+
+  val body = b"{\"content\":\"hi\"}"
+  val postWire = encodeHttpRequest("POST", "discord.com", "/api/v10/channels/1/messages", hdrs, body)
+  val getWire = encodeHttpRequest("GET", "discord.com", "/api/v10/gateway", Buf<HttpHeader>(), Bytes())
+  val emptyPostWire = encodeHttpRequest("POST", "discord.com", "/api/v10/ping", Buf<HttpHeader>(), Bytes())
+
+  lawBytesStartsWith(postWire, b"POST /api/v10/channels/1/messages HTTP/1.1\r\nHost: discord.com\r\n") &&
+    !lawBytesContains(postWire, b"should-be-ignored") &&
+    lawBytesContains(postWire, b"Authorization: Bot tok123\r\n") &&
+    lawBytesContains(postWire, b"Content-Length: 16\r\n\r\n") &&
+    lawBytesEndsWith(postWire, body) &&
+    lawBytesStartsWith(getWire, b"GET /api/v10/gateway HTTP/1.1\r\nHost: discord.com\r\n\r\n") &&
+    !lawBytesContains(getWire, b"Content-Length:") &&
+    lawBytesContains(emptyPostWire, b"Content-Length: 0\r\n\r\n")
+}
+
+law rest_parse_http_response_head_and_headers(): {
+  val raw = b"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nx-ratelimit-bucket: bkt99\r\nContent-Length: 11\r\n\r\n{\"ok\":true}"
+  val rComp = parseHttpResponseHead(raw)
+  val completeOk = when (rComp) {
+    is Ok -> {
+      val hOpt = rComp.value.share()
+      if (hOpt != null) {
+        val h: HttpResponseHead = hOpt
+        val bodyPart = raw.sub(h.bodyOffset, raw.len - h.bodyOffset).toBuf()
+        h.status == 200u64 &&
+          optStrEq(findHttpHeader(h.headers, "content-type"), "application/json") &&
+          optStrEq(findHttpHeader(h.headers, "X-RATELIMIT-BUCKET"), "bkt99") &&
+          findHttpHeader(h.headers, "X-Missing") == null &&
+          bodyPart == b"{\"ok\":true}"
+      } else { false }
+    }
+    is Err -> false
+  }
+
+  val rInc = parseHttpResponseHead(b"HTTP/1.1 200 OK\r\nContent-Length: 5\r\n")
+  val incompleteOk = when (rInc) {
+    is Ok -> {
+      val v = rInc.value.share()
+      v == null
+    }
+    is Err -> false
+  }
+
+  val rBadVer = parseHttpResponseHead(b"HTTP/2.0 200 OK\r\n\r\n")
+  val rBadHdr = parseHttpResponseHead(b"HTTP/1.1 200 OK\r\nMalformedNoColon\r\n\r\n")
+  val badVer = when (rBadVer) { is Err -> true; is Ok -> false }
+  val badHdr = when (rBadHdr) { is Err -> true; is Ok -> false }
+
+  completeOk && incompleteOk && badVer && badHdr
+}
+
+law rest_extract_ratelimit_headers(): {
+  val rawGlobal = b"HTTP/1.1 429 Too Many Requests\r\nx-ratelimit-bucket: abc123\r\nX-RateLimit-Limit: 5\r\nx-ratelimit-remaining: 0\r\nX-RateLimit-Reset-After: 1.5\r\nRetry-After: 2.25\r\nX-RateLimit-Global: true\r\n\r\n"
+  val rHead = parseHttpResponseHead(rawGlobal)
+  val globalOk = when (rHead) {
+    is Ok -> {
+      val hOpt = rHead.value.share()
+      if (hOpt != null) {
+        val h: HttpResponseHead = hOpt
+        val rl = extractRateLimitHeaders(h.headers)
+        rl == RateLimitHeaders("abc123", 5u64, 0u64, 1500u64, true, 2250u64)
+      } else { false }
+    }
+    is Err -> false
+  }
+
+  var scopeHdrs = Buf<HttpHeader>()
+  scopeHdrs.push(HttpHeader("X-RateLimit-Scope", "global"))
+  scopeHdrs.push(HttpHeader("Retry-After", "0.0001"))
+  val scopeRl = extractRateLimitHeaders(scopeHdrs)
+
+  var userHdrs = Buf<HttpHeader>()
+  userHdrs.push(HttpHeader("X-RateLimit-Scope", "user"))
+  userHdrs.push(HttpHeader("X-RateLimit-Bucket", "u1"))
+  val userRl = extractRateLimitHeaders(userHdrs)
+
+  globalOk &&
+    scopeRl.isGlobal && scopeRl.retryAfterMs == 1u64 &&
+    !userRl.isGlobal && userRl.bucket == "u1"
+}
+
+law rest_decode_chunked_body_valid_and_malformed(): {
+  val multi = b"5\r\nHello\r\nA;ext=1\r\n, Discord!\r\n0\r\nX-Trailer: yes\r\n\r\n"
+  val rMulti = decodeChunkedBody(multi)
+  val rEmpty = decodeChunkedBody(b"0\r\n\r\n")
+  val rBadHex = decodeChunkedBody(b"ZZ\r\nhi\r\n0\r\n\r\n")
+  val rTrunc = decodeChunkedBody(b"5\r\nhi")
+  val rNoCrlf = decodeChunkedBody(b"2\r\nhiXX0\r\n\r\n")
+  val rNoTerm = decodeChunkedBody(b"2\r\nhi\r\n")
+
+  val okMulti = when (rMulti) { is Ok -> rMulti.value == b"Hello, Discord!"; is Err -> false }
+  val okEmpty = when (rEmpty) { is Ok -> rEmpty.value.len == 0u64; is Err -> false }
+  val rejBadHex = when (rBadHex) { is Err -> true; is Ok -> false }
+  val rejTruncPayload = when (rTrunc) { is Err -> true; is Ok -> false }
+  val rejMissingCrlf = when (rNoCrlf) { is Err -> true; is Ok -> false }
+  val rejNoTerm = when (rNoTerm) { is Err -> true; is Ok -> false }
+
+  okMulti && okEmpty && rejBadHex && rejTruncPayload && rejMissingCrlf && rejNoTerm
+}
+
+// Property: arbitrary 2-chunk payloads encoded per RFC 9112 roundtrip through decodeChunkedBody.
+law rest_decode_chunked_body_roundtrip_property(a: Bytes, b: Bytes): {
+  var wire = Bytes()
+  lawAppendChunk(wire, a)
+  lawAppendChunk(wire, b)
+  wire.append(b"0\r\n\r\n")
+
+  var expected = Bytes.withCapacity(a.len + b.len)
+  expected.append(a)
+  expected.append(b)
+
+  val dec = decodeChunkedBody(wire)
+  when (dec) {
+    is Ok -> dec.value == expected
+    is Err -> false
+  }
+}
+
+law rest_encode_multipart_form_data_binary_safe(): {
+  val boundary = "CleverBoundary98765"
+  val payloadJson = "{\"content\":\"see attachment\"}"
+  val binData = b"\x89PNG\r\n\x1a\n\x00\xff\xfe\x01\x02"
+  val body = encodeMultipartFormData(boundary, payloadJson, "shot.png", binData, "image/png")
+
+  lawBytesStartsWith(body, b"--CleverBoundary98765\r\n") &&
+    lawBytesContains(body, b"Content-Disposition: form-data; name=\"payload_json\"\r\nContent-Type: application/json\r\n\r\n{\"content\":\"see attachment\"}") &&
+    lawBytesContains(body, b"Content-Disposition: form-data; name=\"files[0]\"; filename=\"shot.png\"\r\nContent-Type: image/png\r\n\r\n") &&
+    lawBytesContains(body, binData) &&
+    lawBytesEndsWith(body, b"\r\n--CleverBoundary98765--\r\n")
+}
+
+law rest_url_encode_path_segment(): {
+  urlEncodePathSegment("AZaz09-._~") == "AZaz09-._~" &&
+    urlEncodePathSegment("hello world") == "hello%20world" &&
+    urlEncodePathSegment("custom:12345") == "custom%3A12345" &&
+    urlEncodePathSegment("a/b?c#d") == "a%2Fb%3Fc%23d" &&
+    urlEncodePathSegment("🔥") == "%F0%9F%94%A5"
+}
+
+law rest_ed25519_rfc8032_test_vectors(): {
+  // RFC 8032 §7.1 TEST 1 (empty message)
+  val pk1 = "d75a980182b10ab7d54bfed3c964073a0ee172f3daa62325af021a68f707511a"
+  val sig1 = "e5564300c360ac729086e2cc806e828a84877f1eb8e5d974d873e065224901555fb8821590a33bacc61e39701cf9b46bd25bf5f0595bbe24655141438e7a100b"
+  val t1Ok = verifyDiscordInteractionSignature(pk1, sig1, "", Bytes())
+  val t1Rej = !verifyDiscordInteractionSignature(pk1, sig1, "", b"x")
+
+  // RFC 8032 §7.1 TEST 2 (1-byte message 0x72 = "r")
+  val pk2 = "3d4017c3e843895a92b70aa74d1b7ebc9c982ccf2ec4968cc0cd55f12af4660c"
+  val sig2 = "92a009a9f0d4cab8720e820b5f642540a2b27b5416503f8fb3762223ebdb69da085ac1e43e15996e458f3613d0f11d8c387b2eaeb4302aeeb00d291612bb0c00"
+  val t2BodyOk = verifyDiscordInteractionSignature(pk2, sig2, "", b"r")
+  val t2TsOk = verifyDiscordInteractionSignature(pk2, sig2, "r", Bytes())
+  val t2Rej = !verifyDiscordInteractionSignature(pk2, sig2, "s", Bytes())
+
+  t1Ok && t1Rej && t2BodyOk && t2TsOk && t2Rej
+}
+
+law rest_ed25519_interaction_sign_verify_and_tamper_reject(): {
+  var seed: Array<Secret<U8>, 32> = [0u8; 32]
+  for (i in 0u64 until 32u64) { seed[i] = ((i * 19u64 + 7u64) & 0xFFu64).truncU8() }
+  var pkBytes: Array<U8, 32> = [0u8; 32]
+  ed25519PublicKey(pkBytes, seed)
+
+  val ts = "1700000000"
+  val rawBody = b"{\"type\":1}"
+  var signedMsg = Bytes.withCapacity(ts.utf8.len + rawBody.len)
+  signedMsg.append(ts.utf8)
+  signedMsg.append(rawBody)
+
+  var sigBytes: Array<U8, 64> = [0u8; 64]
+  ed25519Sign(sigBytes, seed, pkBytes, signedMsg)
+
+  val pkHex = lawArr32ToHex(pkBytes)
+  val sigHex = lawArr64ToHex(sigBytes)
+
+  var badSigBytes: Array<U8, 64> = [0u8; 64]
+  for (i in 0u64 until 64u64) { badSigBytes[i] = sigBytes[i] }
+  badSigBytes[63u64] = badSigBytes[63u64] ^ 1u8
+  val badSigHex = lawArr64ToHex(badSigBytes)
+
+  var badPkBytes: Array<U8, 32> = [0u8; 32]
+  for (i in 0u64 until 32u64) { badPkBytes[i] = pkBytes[i] }
+  badPkBytes[0u64] = badPkBytes[0u64] ^ 1u8
+  val badPkHex = lawArr32ToHex(badPkBytes)
+
+  verifyDiscordInteractionSignature(pkHex, sigHex, ts, rawBody) &&
+    !verifyDiscordInteractionSignature(pkHex, sigHex, ts, b"{\"type\":2}") &&
+    !verifyDiscordInteractionSignature(pkHex, sigHex, "1700000001", rawBody) &&
+    !verifyDiscordInteractionSignature(pkHex, badSigHex, ts, rawBody) &&
+    !verifyDiscordInteractionSignature(badPkHex, sigHex, ts, rawBody) &&
+    !verifyDiscordInteractionSignature("abcd", sigHex, ts, rawBody) &&
+    !verifyDiscordInteractionSignature(pkHex, "abcd", ts, rawBody) &&
+    !verifyDiscordInteractionSignature(
+      "zzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzz",
+      sigHex,
+      ts,
+      rawBody
+    )
+}
+
+law rest_client_builder_configuration(): {
+  val defBase = DISCORD_API_BASE_URL
+  val defUa = DISCORD_USER_AGENT
+  val c1 = newRestClient(botToken("secret-rest"))
+  val c2 = newPublicRestClient()
+    .withApiBaseUrl("http://127.0.0.1:9000/api/v10")
+    .withUserAgent("TestBot/1.0")
+    .withCaAnchor(anchorWe1Der())
+
+  c1.cfg.apiBaseUrl == defBase &&
+    c1.cfg.userAgent == defUa &&
+    c1.cfg.caAnchors.len == 3u64 &&
+    !c1.cfg.token.isEmpty() &&
+    c2.cfg.token.isEmpty() &&
+    c2.cfg.apiBaseUrl == "http://127.0.0.1:9000/api/v10" &&
+    c2.cfg.userAgent == "TestBot/1.0" &&
+    c2.cfg.caAnchors.len == 4u64
+}
+
+// ---- 7. Gateway v10 State Machine (`gateway.clvr`) ----------------------------------------
+
+// Property: gatewayBackoffMs is always within [1000, 30000], overflow-free, and monotonic.
+law gateway_backoff_bounds_and_monotonic(a: U64, b: U64): {
+  val ba = gatewayBackoffMs(a)
+  val bb = gatewayBackoffMs(b)
+  val inRange = ba >= GATEWAY_BACKOFF_BASE_MS &&
+    ba <= GATEWAY_BACKOFF_MAX_MS &&
+    bb >= GATEWAY_BACKOFF_BASE_MS &&
+    bb <= GATEWAY_BACKOFF_MAX_MS
+  val mono = !(a <= b) || ba <= bb
+  inRange && mono
+}
+
+law gateway_backoff_exact_schedule_and_overflow_safety(): {
+  gatewayBackoffMs(0u64) == 1000u64 &&
+    gatewayBackoffMs(1u64) == 2000u64 &&
+    gatewayBackoffMs(2u64) == 4000u64 &&
+    gatewayBackoffMs(3u64) == 8000u64 &&
+    gatewayBackoffMs(4u64) == 16000u64 &&
+    gatewayBackoffMs(5u64) == 30000u64 &&
+    gatewayBackoffMs(64u64) == 30000u64 &&
+    gatewayBackoffMs(0xFFFF_FFFF_FFFF_FFFFu64) == 30000u64
+}
+
+law gateway_normalize_url_and_idempotence(): {
+  val defUrl = DISCORD_GATEWAY_URL
+  val u1 = normalizeGatewayUrl("wss://gateway.discord.gg")
+  val u2 = normalizeGatewayUrl("wss://gateway.discord.gg/")
+  val u3 = normalizeGatewayUrl("wss://us-east1.discord.gg/gw")
+  val u4 = normalizeGatewayUrl("wss://gateway.discord.gg/?compress=zlib")
+  val u5 = normalizeGatewayUrl("")
+
+  u1 == "wss://gateway.discord.gg/?v=10&encoding=json" &&
+    u2 == "wss://gateway.discord.gg/?v=10&encoding=json" &&
+    u3 == "wss://us-east1.discord.gg/gw?v=10&encoding=json" &&
+    u4 == "wss://gateway.discord.gg/?compress=zlib&v=10&encoding=json" &&
+    u5 == defUrl &&
+    normalizeGatewayUrl(u1) == u1 &&
+    normalizeGatewayUrl(u2) == u2 &&
+    normalizeGatewayUrl(u3) == u3 &&
+    normalizeGatewayUrl(u4) == u4 &&
+    normalizeGatewayUrl(u5) == u5
+}
+
+private fun gatewayFullLifecycleOk(): Bool {
+  val noPres: PresenceConfig? = null
+  var gm = newGatewayMachine(botToken("live-tok"), INTENT_DEFAULT_BOT, "", noPres)
+  if (gm.state != GatewayState.Disconnected || gm.canResume()) { return false }
+
+  // 1. Connect -> WaitingHello
+  val aConn = gm.onConnected()
+  if (gm.state != GatewayState.WaitingHello || aConn.len != 0u64) { return false }
+
+  // 2. OP 10 Hello -> Identifying + SendJson(Identify)
+  val aHello = gm.onTextMessage("{\"op\":10,\"s\":null,\"t\":null,\"d\":{\"heartbeat_interval\":40000}}", 1000u64, 500u64)
+  if (gm.state != GatewayState.Identifying || gm.heartbeatIntervalMs != 40000u64 || gm.nextHeartbeatDueMs != 21000u64) {
+    return false
+  }
+  if (aHello.len != 1u64 || !optU64Eq(lawActionSendOp(aHello[0u64]), OP_IDENTIFY)) { return false }
+
+  // 3. READY dispatch -> Ready, stores sessionId + resumeGatewayUrl + lastSeq
+  val aReady = gm.onTextMessage(lawReadyFrameJson(1u64, "sess-life", "wss://resume-life.discord.gg"), 1100u64, 500u64)
+  if (gm.state != GatewayState.Ready || gm.sessionId != "sess-life" || gm.resumeGatewayUrl != "wss://resume-life.discord.gg") {
+    return false
+  }
+  if (!optU64Eq(gm.lastSeq, 1u64) || !gm.canResume() || aReady.len != 1u64) { return false }
+  val readyAct = aReady[0u64].share()
+  val readyEvOk = when (readyAct) {
+    is GatewayAction.EmitEvent -> {
+      val ev = readyAct.event.share()
+      when (ev) {
+        is GatewayEvent.Ready -> ev.ready.sessionId == "sess-life"
+        else -> false
+      }
+    }
+    else -> false
+  }
+  if (!readyEvOk) { return false }
+
+  // 4. Before heartbeat due -> no actions; at due -> SendJson(OP_HEARTBEAT)
+  if (gm.onTick(20999u64).len != 0u64) { return false }
+  val aHb1 = gm.onTick(21000u64)
+  if (aHb1.len != 1u64 || !gm.heartbeatAckPending || gm.lastHeartbeatSentMs != 21000u64 || gm.nextHeartbeatDueMs != 61000u64) {
+    return false
+  }
+  val hb1Act = aHb1[0u64].share()
+  val hb1Ok = when (hb1Act) {
+    is GatewayAction.SendJson -> {
+      val envRes = decodeGatewayEnvelope(hb1Act.payload)
+      when (envRes) {
+        is Ok -> envRes.value.op == OP_HEARTBEAT && envRes.value.dataJson == "1"
+        is Err -> false
+      }
+    }
+    else -> false
+  }
+  if (!hb1Ok) { return false }
+
+  // 5. OP 11 Heartbeat ACK -> clears pending & records latency (45 ms)
+  val aAck = gm.onTextMessage("{\"op\":11,\"s\":null,\"t\":null,\"d\":null}", 21045u64, 500u64)
+  if (aAck.len != 0u64 || gm.heartbeatAckPending || gm.lastLatencyMs != 45u64 || gm.heartbeatsAcked != 1u64) {
+    return false
+  }
+
+  // 6. Send 2nd heartbeat, DO NOT ACK -> next tick detects zombie connection & emits Reconnect(resume=true)
+  val aHb2 = gm.onTick(61000u64)
+  if (aHb2.len != 1u64 || !gm.heartbeatAckPending) { return false }
+  val aZombie = gm.onTick(101000u64)
+  if (gm.state != GatewayState.Reconnecting || !gm.wantResume || aZombie.len != 1u64) { return false }
+  val zombieOk = aZombie[0u64] == GatewayAction.Reconnect(
+    "wss://resume-life.discord.gg/?v=10&encoding=json",
+    true,
+    GATEWAY_BACKOFF_BASE_MS
+  )
+  if (!zombieOk) { return false }
+
+  // 7. Reconnect transport + OP 10 Hello -> Resuming + SendJson(OP_RESUME)
+  val _c2 = gm.onConnected()
+  val aHello2 = gm.onTextMessage("{\"op\":10,\"s\":null,\"t\":null,\"d\":{\"heartbeat_interval\":41250}}", 102000u64, 1000u64)
+  if (gm.state != GatewayState.Resuming || aHello2.len != 1u64) { return false }
+  val resAct = aHello2[0u64].share()
+  val resumeSendOk = when (resAct) {
+    is GatewayAction.SendJson -> {
+      val envRes = decodeGatewayEnvelope(resAct.payload)
+      when (envRes) {
+        is Ok -> {
+          val env = envRes.value.share()
+          val dRes = parseJson(env.dataJson)
+          when (dRes) {
+            is Ok ->
+              env.op == OP_RESUME &&
+                optStrEq(jsonGetStr(dRes.value, "session_id"), "sess-life") &&
+                optU64Eq(jsonGetU64(dRes.value, "seq"), 1u64)
+            is Err -> false
+          }
+        }
+        is Err -> false
+      }
+    }
+    else -> false
+  }
+  if (!resumeSendOk) { return false }
+
+  // 8. RESUMED dispatch -> returns to Ready and resets reconnectAttempt
+  val aResumed = gm.onTextMessage("{\"op\":0,\"s\":2,\"t\":\"RESUMED\",\"d\":{}}", 102100u64, 1000u64)
+  gm.state == GatewayState.Ready &&
+    gm.reconnectAttempt == 0u64 &&
+    optU64Eq(gm.lastSeq, 2u64) &&
+    aResumed.len == 1u64 &&
+    aResumed[0u64] == GatewayAction.EmitEvent(GatewayEvent.Resumed)
+}
+
+law gateway_full_lifecycle_identify_heartbeat_zombie_resume():
+  gatewayFullLifecycleOk()
+
+law gateway_server_requested_heartbeat_op1(): {
+  var gm = lawMakeReadyGatewayMachine("sess-hb", "wss://r.discord.gg", 7u64)
+  val acts = gm.onTextMessage("{\"op\":1,\"s\":null,\"t\":null,\"d\":null}", 2000u64, 500u64)
+  val sentOk = if (acts.len == 1u64) {
+    val act0 = acts[0u64].share()
+    when (act0) {
+      is GatewayAction.SendJson -> {
+        val envRes = decodeGatewayEnvelope(act0.payload)
+        when (envRes) {
+          is Ok -> envRes.value.op == OP_HEARTBEAT && envRes.value.dataJson == "7"
+          is Err -> false
+        }
+      }
+      else -> false
+    }
+  } else { false }
+  sentOk && gm.heartbeatsSent == 1u64 && gm.state == GatewayState.Ready
+}
+
+law gateway_op7_reconnect_resumes_at_resume_url(): {
+  var gm = lawMakeReadyGatewayMachine("sess-op7", "wss://op7.discord.gg", 12u64)
+  val acts = gm.onTextMessage("{\"op\":7,\"s\":null,\"t\":null,\"d\":null}", 3000u64, 500u64)
+  gm.state == GatewayState.Reconnecting &&
+    gm.wantResume &&
+    gm.sessionId == "sess-op7" &&
+    optU64Eq(gm.lastSeq, 12u64) &&
+    acts.len == 1u64 &&
+    acts[0u64] == GatewayAction.Reconnect(
+      "wss://op7.discord.gg/?v=10&encoding=json",
+      true,
+      GATEWAY_BACKOFF_BASE_MS
+    )
+}
+
+law gateway_op9_invalid_session_false_vs_true(): {
+  val defUrl = DISCORD_GATEWAY_URL
+
+  // Non-resumable (false): clears session & reconnects for fresh Identify.
+  var gmFalse = lawMakeReadyGatewayMachine("sess-f", "wss://rf.discord.gg", 15u64)
+  val aFalse = gmFalse.onTextMessage("{\"op\":9,\"s\":null,\"t\":null,\"d\":false}", 4000u64, 500u64)
+  val _cf = gmFalse.onConnected()
+  val aHelloF = gmFalse.onTextMessage("{\"op\":10,\"s\":null,\"t\":null,\"d\":{\"heartbeat_interval\":40000}}", 5000u64, 500u64)
+  val falseIdentifyOk = aHelloF.len == 1u64 && optU64Eq(lawActionSendOp(aHelloF[0u64]), OP_IDENTIFY)
+  val caseFalseOk = gmFalse.sessionId == "" &&
+    gmFalse.resumeGatewayUrl == "" &&
+    gmFalse.lastSeq == null &&
+    !gmFalse.canResume() &&
+    aFalse.len == 1u64 &&
+    aFalse[0u64] == GatewayAction.Reconnect(defUrl, false, GATEWAY_BACKOFF_BASE_MS) &&
+    gmFalse.state == GatewayState.Identifying &&
+    falseIdentifyOk
+
+  // Resumable (true): preserves session & reconnects to resume URL for Resume.
+  var gmTrue = lawMakeReadyGatewayMachine("sess-t", "wss://rt.discord.gg", 16u64)
+  val aTrue = gmTrue.onTextMessage("{\"op\":9,\"s\":null,\"t\":null,\"d\":true}", 4000u64, 500u64)
+  val _ct = gmTrue.onConnected()
+  val aHelloT = gmTrue.onTextMessage("{\"op\":10,\"s\":null,\"t\":null,\"d\":{\"heartbeat_interval\":40000}}", 5000u64, 500u64)
+  val trueResumeOk = aHelloT.len == 1u64 && optU64Eq(lawActionSendOp(aHelloT[0u64]), OP_RESUME)
+  val caseTrueOk = gmTrue.sessionId == "sess-t" &&
+    optU64Eq(gmTrue.lastSeq, 16u64) &&
+    gmTrue.canResume() &&
+    aTrue.len == 1u64 &&
+    aTrue[0u64] == GatewayAction.Reconnect("wss://rt.discord.gg/?v=10&encoding=json", true, GATEWAY_BACKOFF_BASE_MS) &&
+    gmTrue.state == GatewayState.Resuming &&
+    trueResumeOk
+
+  caseFalseOk && caseTrueOk
+}
+
+law gateway_on_close_fatal_reidentify_and_resume(): {
+  val defUrl = DISCORD_GATEWAY_URL
+
+  // 4004 -> FatalError + ClosedFatal
+  var gmFatal = lawMakeReadyGatewayMachine("sess-1", "wss://r1.discord.gg", 5u64)
+  val aFatal = gmFatal.onClose(GW_CLOSE_AUTHENTICATION_FAILED, "auth failed")
+  val fatalOk = gmFatal.state == GatewayState.ClosedFatal &&
+    aFatal.len == 1u64 &&
+    aFatal[0u64] == GatewayAction.FatalError(GW_CLOSE_AUTHENTICATION_FAILED, "auth failed")
+
+  // 4007 -> clears session + Reidentify reconnect
+  var gmReid = lawMakeReadyGatewayMachine("sess-2", "wss://r2.discord.gg", 6u64)
+  val aReid = gmReid.onClose(GW_CLOSE_INVALID_SEQ, "invalid seq")
+  val reidOk = gmReid.state == GatewayState.Reconnecting &&
+    gmReid.sessionId == "" &&
+    gmReid.lastSeq == null &&
+    !gmReid.canResume() &&
+    aReid.len == 1u64 &&
+    aReid[0u64] == GatewayAction.Reconnect(defUrl, false, GATEWAY_BACKOFF_BASE_MS)
+
+  // 4000 -> preserves session + Resume reconnect
+  var gmRes = lawMakeReadyGatewayMachine("sess-3", "wss://r3.discord.gg", 7u64)
+  val aRes = gmRes.onClose(GW_CLOSE_UNKNOWN_ERROR, "unknown")
+  val resOk = gmRes.state == GatewayState.Reconnecting &&
+    gmRes.sessionId == "sess-3" &&
+    optU64Eq(gmRes.lastSeq, 7u64) &&
+    gmRes.wantResume &&
+    aRes.len == 1u64 &&
+    aRes[0u64] == GatewayAction.Reconnect("wss://r3.discord.gg/?v=10&encoding=json", true, GATEWAY_BACKOFF_BASE_MS)
+
+  fatalOk && reidOk && resOk
+}
+
+law gateway_on_transport_error_backoff_and_presence_update(): {
+  var gmErr = lawMakeReadyGatewayMachine("sess-4", "wss://r4.discord.gg", 8u64)
+  val e1 = gmErr.onTransportError("reset 1")
+  val e2 = gmErr.onTransportError("reset 2")
+  val e3 = gmErr.onTransportError("reset 3")
+  val errOk = e1.len == 1u64 &&
+    e2.len == 1u64 &&
+    e3.len == 1u64 &&
+    e1[0u64] == GatewayAction.Reconnect("wss://r4.discord.gg/?v=10&encoding=json", true, 1000u64) &&
+    e2[0u64] == GatewayAction.Reconnect("wss://r4.discord.gg/?v=10&encoding=json", true, 2000u64) &&
+    e3[0u64] == GatewayAction.Reconnect("wss://r4.discord.gg/?v=10&encoding=json", true, 4000u64)
+
+  val presJson = gmErr.updatePresenceJson(presenceListening("synthwave"))
+  val envRes = decodeGatewayEnvelope(presJson)
+  val presOk = when (envRes) {
+    is Ok -> envRes.value.op == OP_PRESENCE_UPDATE
+    is Err -> false
+  }
+  val storedPres = gmErr.presence.share()
+  val storedOk = storedPres != null
+
+  errOk && presOk && storedOk
+}
+
+law gateway_config_builder_configuration(): {
+  val defUrl = DISCORD_GATEWAY_URL
+  val presOpt: PresenceConfig? = presenceWatching("events")
+  val cfg0 = defaultGatewayConfig(botToken("gw-tok"), INTENT_DEFAULT_BOT)
+  val cfg1 = cfg0.clone()
+    .withGatewayUrl("wss://custom.discord.gg/?v=10&encoding=json")
+    .withPresence(presOpt)
+    .withCaAnchors(allDiscordAnchors())
+    .withConnectTimeoutMs(5000u64)
+    .withPollSliceMs(100u64)
+
+  val p0 = cfg0.presence.share()
+  val p1 = cfg1.presence.share()
+  cfg0.gatewayUrl == defUrl &&
+    cfg0.caAnchors.len == 2u64 &&
+    p0 == null &&
+    cfg1.gatewayUrl == "wss://custom.discord.gg/?v=10&encoding=json" &&
+    p1 != null &&
+    cfg1.caAnchors.len == 3u64 &&
+    cfg1.connectTimeoutMs == 5000u64 &&
+    cfg1.pollSliceMs == 100u64
+}
