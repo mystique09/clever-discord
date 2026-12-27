@@ -1,5 +1,8 @@
 # clever-discord
 
+> [!WARNING]
+> **Experimental — Not Production-Ready.** This library targets CleverLang `0.4` (beta) and relies on custom pure-CleverLang Gateway/REST clients and a vendored pure-CleverLang TLS 1.3 (`P-384`) engine (`vendor/tls13_p384`) that have not undergone a formal security audit. CleverLang's native `Net` runtime is currently POSIX-only (Linux/macOS), Voice is not implemented, and APIs may change before `1.0`. Use for experimentation, learning, and prototyping rather than production workloads.
+
 Pure CleverLang Discord Bot library for **Discord Gateway v10** and **Discord REST API v10** — built end-to-end without OpenSSL, libcurl, or C wrappers.
 
 - **Zero `unsafe`**, **zero `extern`** across all `src/*.clvr`, `examples/*.clvr`, and `vendor/tls13_p384/src/*.clvr`
@@ -93,6 +96,9 @@ val _ = discordBot(token).runWith(net, rng, clock, out, handler)
 
 ### Building & Running Examples
 
+> [!NOTE]
+> `clever.toml` currently resolves `clever_ws` via a local sibling path (`path = "../clever-ws"`). Clone [`mystique09/clever-ws`](https://github.com/mystique09/clever-ws) alongside this repository before running `clever lock --accept` or building examples.
+
 On **Linux / macOS** (native CleverLang POSIX runtime):
 
 ```bash
@@ -152,3 +158,9 @@ clever test src/laws.clvr --n 100
 | `src/laws.clvr` | Property-based and deterministic protocol & handler verification laws (`clever test`) |
 | `vendor/tls13_p384/` | Vendored pure-CleverLang TLS 1.3 engine extended with ECDSA P-384 (`secp384r1` + SHA-384) for Discord's `WE6` CA |
 | `examples/` | Runnable `ping_bot.clvr`, `slash_bot.clvr`, `mock_gateway_test.clvr`, and `live_discord_probe.clvr` |
+
+## License
+
+`clever-discord` is licensed under the [MIT License](LICENSE).
+
+The vendored TLS 1.3 engine in `vendor/tls13_p384/` is adapted from [`cleverlang/clever-libs`](https://github.com/cleverlang/clever-libs) and remains licensed under the **Apache License 2.0 WITH LLVM-exception** (see [`vendor/tls13_p384/LICENSE`](vendor/tls13_p384/LICENSE) and [`vendor/tls13_p384/NOTICE`](vendor/tls13_p384/NOTICE)).
