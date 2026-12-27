@@ -1,0 +1,797 @@
+package clever_discord
+
+// High-level ergonomic Discord Bot API (`discordBot`, `BotBuilder`, `DiscordBot`) and
+// pure prefixed command parser (`parsePrefixedCommand`).
+// Zero `unsafe`, zero `extern`.
+
+// ---- Pure Command Parsing Helper ----------------------------------------------------------
+
+@derive(Eq)
+data ParsedCommand(
+  val name: String,
+  val args: String
+)
+
+private fun botIsAsciiWs(c: U8): Bool =
+  c == 32u8 || c == 9u8 || c == 13u8 || c == 10u8
+
+private fun botAsciiLower(c: U8): U8 =
+  if (c >= 65u8 && c <= 90u8) { c + 32u8 } else { c }
+
+// Parse a prefixed command such as `!ping` or `!echo hello world`.
+// Strips `prefix`, extracts a lowercase command name up to the first ASCII whitespace,
+// and trims leading and trailing ASCII whitespace from the remaining argument text.
+fun parsePrefixedCommand(content: &String, prefix: &String): ParsedCommand? {
+  val cb = content.utf8
+  val pb = prefix.utf8
+  if (pb.len == 0u64 || cb.len <= pb.len) {
+    return null
+  }
+  for (i in 0u64 until pb.len) {
+    if (cb[i] != pb[i]) {
+      return null
+    }
+  }
+
+  val nameStart = pb.len
+  var nameEnd = nameStart
+  while (nameEnd < cb.len && !botIsAsciiWs(cb[nameEnd])) decreases (cb.len - nameEnd) {
+    nameEnd = nameEnd + 1u64
+  }
+  if (nameEnd == nameStart) {
+    return null
+  }
+
+  var nameBytes = Bytes.withCapacity(nameEnd - nameStart)
+  for (i in nameStart until nameEnd) {
+    nameBytes.push(botAsciiLower(cb[i]))
+  }
+  val name = String.fromUtf8(nameBytes) ?: return null
+
+  var argsStart = nameEnd
+  while (argsStart < cb.len && botIsAsciiWs(cb[argsStart])) decreases (cb.len - argsStart) {
+    argsStart = argsStart + 1u64
+  }
+  var argsEnd = cb.len
+  while (argsEnd > argsStart && botIsAsciiWs(cb[argsEnd - 1u64])) decreases (argsEnd - argsStart) {
+    argsEnd = argsEnd - 1u64
+  }
+
+  val args = if (argsStart < argsEnd) {
+    val len = argsEnd - argsStart
+    var argBytes = Bytes.withCapacity(len)
+    argBytes.append(cb.sub(argsStart, len))
+    String.fromUtf8(argBytes) ?: ""
+  } else {
+    ""
+  }
+
+  ParsedCommand(name, args)
+}
+
+// ---- Fluent Bot Configuration & Builder ---------------------------------------------------
+
+data BotConfig(
+  val token: BotToken,
+  val intents: U64,
+  val prefix: String,
+  val presence: PresenceConfig?,
+  val gatewayUrl: String,
+  val apiBaseUrl: String,
+  val gatewayAnchors: Buf<Bytes>,
+  val restAnchors: Buf<Bytes>,
+  val pollSliceMs: U64,
+  val autoDiscoverGateway: Bool,
+  val maxReconnectAttempts: U64
+)
+
+private fun botCloneAnchors(anchors: &Buf<Bytes>): Buf<Bytes> {
+  var out = Buf<Bytes>.withCapacity(anchors.len)
+  for (i in 0u64 until anchors.len) {
+    out.push(anchors[i].share())
+  }
+  out
+}
+
+private fun botConfigClone(c: &BotConfig): BotConfig =
+  BotConfig(
+    BotToken(c.token.raw.share()),
+    c.intents,
+    c.prefix.share(),
+    c.presence.share(),
+    c.gatewayUrl.share(),
+    c.apiBaseUrl.share(),
+    botCloneAnchors(c.gatewayAnchors),
+    botCloneAnchors(c.restAnchors),
+    c.pollSliceMs,
+    c.autoDiscoverGateway,
+    c.maxReconnectAttempts
+  )
+
+data BotBuilder(
+  val cfg: BotConfig
+)
+
+// Start building a Discord bot with default intents, `!` prefix, Discord v10 URLs,
+// verified TLS 1.3 trust anchors, and automatic Gateway URL discovery enabled.
+fun discordBot(token: &String): BotBuilder =
+  BotBuilder(
+    BotConfig(
+      botToken(token),
+      INTENT_DEFAULT_BOT,
+      "!",
+      null,
+      DISCORD_GATEWAY_URL,
+      DISCORD_API_BASE_URL,
+      gatewayDiscordAnchors(),
+      defaultDiscordAnchors(),
+      GATEWAY_DEFAULT_POLL_SLICE_MS,
+      true,
+      GATEWAY_DEFAULT_MAX_RECONNECT_ATTEMPTS
+    )
+  )
+
+// Set the Gateway intents bitmask (e.g. `INTENT_DEFAULT_BOT` or `INTENT_GUILDS | INTENT_GUILD_MESSAGES`).
+fun BotBuilder.intents(this, mask: U64): BotBuilder {
+  val c = botConfigClone(this.cfg)
+  BotBuilder(
+    BotConfig(
+      BotToken(c.token.raw.share()),
+      mask,
+      c.prefix.share(),
+      c.presence.share(),
+      c.gatewayUrl.share(),
+      c.apiBaseUrl.share(),
+      botCloneAnchors(c.gatewayAnchors),
+      botCloneAnchors(c.restAnchors),
+      c.pollSliceMs,
+      c.autoDiscoverGateway,
+      c.maxReconnectAttempts
+    )
+  )
+}
+
+// Set the text command prefix used by `DiscordBot.matchCommand` (default `"!"`).
+fun BotBuilder.prefix(this, p: &String): BotBuilder {
+  val c = botConfigClone(this.cfg)
+  BotBuilder(
+    BotConfig(
+      BotToken(c.token.raw.share()),
+      c.intents,
+      p.share(),
+      c.presence.share(),
+      c.gatewayUrl.share(),
+      c.apiBaseUrl.share(),
+      botCloneAnchors(c.gatewayAnchors),
+      botCloneAnchors(c.restAnchors),
+      c.pollSliceMs,
+      c.autoDiscoverGateway,
+      c.maxReconnectAttempts
+    )
+  )
+}
+
+// Set the initial Gateway presence sent in OP 2 Identify.
+fun BotBuilder.presence(this, p: PresenceConfig): BotBuilder {
+  val c = botConfigClone(this.cfg)
+  BotBuilder(
+    BotConfig(
+      BotToken(c.token.raw.share()),
+      c.intents,
+      c.prefix.share(),
+      p,
+      c.gatewayUrl.share(),
+      c.apiBaseUrl.share(),
+      botCloneAnchors(c.gatewayAnchors),
+      botCloneAnchors(c.restAnchors),
+      c.pollSliceMs,
+      c.autoDiscoverGateway,
+      c.maxReconnectAttempts
+    )
+  )
+}
+
+// Convenience presence helper: "Playing <activity>".
+fun BotBuilder.playing(this, activity: &String): BotBuilder =
+  this.presence(presencePlaying(activity))
+
+// Convenience presence helper: "Watching <activity>".
+fun BotBuilder.watching(this, activity: &String): BotBuilder =
+  this.presence(presenceWatching(activity))
+
+// Convenience presence helper: "Listening to <activity>".
+fun BotBuilder.listening(this, activity: &String): BotBuilder =
+  this.presence(presenceListening(activity))
+
+// Override the Gateway URL explicitly and disable `GET /gateway/bot` auto-discovery.
+fun BotBuilder.gatewayUrl(this, url: &String): BotBuilder {
+  val c = botConfigClone(this.cfg)
+  BotBuilder(
+    BotConfig(
+      BotToken(c.token.raw.share()),
+      c.intents,
+      c.prefix.share(),
+      c.presence.share(),
+      url.share(),
+      c.apiBaseUrl.share(),
+      botCloneAnchors(c.gatewayAnchors),
+      botCloneAnchors(c.restAnchors),
+      c.pollSliceMs,
+      false,
+      c.maxReconnectAttempts
+    )
+  )
+}
+
+// Override the REST API base URL (default `https://discord.com/api/v10`).
+fun BotBuilder.apiBaseUrl(this, url: &String): BotBuilder {
+  val c = botConfigClone(this.cfg)
+  BotBuilder(
+    BotConfig(
+      BotToken(c.token.raw.share()),
+      c.intents,
+      c.prefix.share(),
+      c.presence.share(),
+      c.gatewayUrl.share(),
+      url.share(),
+      botCloneAnchors(c.gatewayAnchors),
+      botCloneAnchors(c.restAnchors),
+      c.pollSliceMs,
+      c.autoDiscoverGateway,
+      c.maxReconnectAttempts
+    )
+  )
+}
+
+// Control whether `connect` calls `GET /gateway/bot` when `gatewayUrl` is the default URL.
+fun BotBuilder.autoDiscoverGateway(this, on: Bool): BotBuilder {
+  val c = botConfigClone(this.cfg)
+  BotBuilder(
+    BotConfig(
+      BotToken(c.token.raw.share()),
+      c.intents,
+      c.prefix.share(),
+      c.presence.share(),
+      c.gatewayUrl.share(),
+      c.apiBaseUrl.share(),
+      botCloneAnchors(c.gatewayAnchors),
+      botCloneAnchors(c.restAnchors),
+      c.pollSliceMs,
+      on,
+      c.maxReconnectAttempts
+    )
+  )
+}
+
+// Set the poll timeout slice (ms) used by `nextEvent` / `nextEventAsync`.
+fun BotBuilder.pollSliceMs(this, ms: U64): BotBuilder {
+  val c = botConfigClone(this.cfg)
+  BotBuilder(
+    BotConfig(
+      BotToken(c.token.raw.share()),
+      c.intents,
+      c.prefix.share(),
+      c.presence.share(),
+      c.gatewayUrl.share(),
+      c.apiBaseUrl.share(),
+      botCloneAnchors(c.gatewayAnchors),
+      botCloneAnchors(c.restAnchors),
+      ms,
+      c.autoDiscoverGateway,
+      c.maxReconnectAttempts
+    )
+  )
+}
+
+// Set the maximum number of consecutive Gateway reconnect attempts before failing.
+fun BotBuilder.maxReconnectAttempts(this, n: U64): BotBuilder {
+  val c = botConfigClone(this.cfg)
+  BotBuilder(
+    BotConfig(
+      BotToken(c.token.raw.share()),
+      c.intents,
+      c.prefix.share(),
+      c.presence.share(),
+      c.gatewayUrl.share(),
+      c.apiBaseUrl.share(),
+      botCloneAnchors(c.gatewayAnchors),
+      botCloneAnchors(c.restAnchors),
+      c.pollSliceMs,
+      c.autoDiscoverGateway,
+      n
+    )
+  )
+}
+
+private fun botBuildGatewayClient(cfg: &BotConfig, urlOverride: &String): GatewayClient {
+  val targetUrl = if (urlOverride.utf8.len > 0u64) {
+    urlOverride.share()
+  } else {
+    cfg.gatewayUrl.share()
+  }
+  val pres: PresenceConfig? = cfg.presence.share()
+  val gwCfg = defaultGatewayConfig(cfg.token, cfg.intents)
+    .withGatewayUrl(targetUrl)
+    .withPresence(pres)
+    .withCaAnchors(cfg.gatewayAnchors)
+    .withPollSliceMs(cfg.pollSliceMs)
+    .withMaxReconnectAttempts(cfg.maxReconnectAttempts)
+  newGatewayClient(gwCfg)
+}
+
+// Materialize a ready-to-connect `DiscordBot` owning both `GatewayClient` and `RestClient`.
+fun BotBuilder.build(this): DiscordBot {
+  val cfg = botConfigClone(this.cfg)
+  val gw = botBuildGatewayClient(cfg, "")
+  val rest = newRestClient(cfg.token)
+    .withApiBaseUrl(cfg.apiBaseUrl)
+    .withCaAnchors(cfg.restAnchors)
+  DiscordBot(cfg, gw, rest, null, false)
+}
+
+// ---- High-Level DiscordBot ----------------------------------------------------------------
+
+data DiscordBot(
+  val cfg: BotConfig,
+  val gateway: GatewayClient,
+  val rest: RestClient,
+  val selfUser: User?,
+  val running: Bool
+)
+
+private fun botPlaceholder(): DiscordBot {
+  val emptyTok = BotToken("")
+  val emptyAnchors = Buf<Bytes>()
+  val dummyCfg = BotConfig(
+    BotToken(""),
+    0u64,
+    "",
+    null,
+    "",
+    "",
+    Buf<Bytes>(),
+    Buf<Bytes>(),
+    GATEWAY_DEFAULT_POLL_SLICE_MS,
+    false,
+    0u64
+  )
+  val dummyGwCfg = GatewayConfig(
+    BotToken(""),
+    0u64,
+    "",
+    null,
+    emptyAnchors,
+    GATEWAY_DEFAULT_CONNECT_TIMEOUT_MS,
+    GATEWAY_DEFAULT_POLL_SLICE_MS,
+    GATEWAY_DEFAULT_MAX_PAYLOAD_BYTES,
+    0u64
+  )
+  val dummyRest = RestClient(
+    RestConfig(
+      emptyTok,
+      "",
+      "",
+      Buf<Bytes>(),
+      1000u64,
+      1000u64,
+      0u64
+    ),
+    newRateLimitStore()
+  )
+  DiscordBot(dummyCfg, newGatewayClient(dummyGwCfg), dummyRest, null, false)
+}
+
+// ---- Lifecycle (Sync) ---------------------------------------------------------------------
+
+// Connect to the Discord Gateway (optionally discovering the WSS URL via `GET /gateway/bot`
+// first when `autoDiscoverGateway` is enabled and `gatewayUrl` is the default URL).
+fun DiscordBot.connect(
+  &mut this,
+  net: &mut Net,
+  rng: &mut Rng,
+  clock: &mut Clock
+): Result<Bool, String> {
+  val cfg = botConfigClone(this.cfg)
+  var gw = this.gateway.share()
+  var rest = this.rest.share()
+  val selfU = this.selfUser.share()
+  var run = this.running
+  this = botPlaceholder()
+
+  val defaultGw = DISCORD_GATEWAY_URL
+  if (cfg.autoDiscoverGateway && cfg.gatewayUrl == defaultGw) {
+    val discRes = rest.getGatewayBot(net, rng, clock)
+    when (discRes) {
+      is Ok -> {
+        val discovered = normalizeGatewayUrl(discRes.value)
+        gw = botBuildGatewayClient(cfg, discovered)
+      }
+      is Err -> {
+        this = DiscordBot(cfg, gw, rest, selfU, run)
+        return Err("failed to discover Discord gateway URL: ${discRes.error}")
+      }
+    }
+  }
+
+  val cr = gw.connect(net, rng, clock)
+  when (cr) {
+    is Ok -> {
+      run = true
+      this = DiscordBot(cfg, gw, rest, selfU, run)
+      Ok(cr.value)
+    }
+    is Err -> {
+      this = DiscordBot(cfg, gw, rest, selfU, run)
+      Err(cr.error.share())
+    }
+  }
+}
+
+// Step the Gateway client by `cfg.pollSliceMs`, caching `selfUser` on `GatewayEvent.Ready`.
+// Returns `Ok(event)` when a Discord event arrives, `Ok(null)` on a quiet tick, or `Err` on fatal error.
+fun DiscordBot.nextEvent(
+  &mut this,
+  net: &mut Net,
+  rng: &mut Rng,
+  clock: &mut Clock
+): Result<GatewayEvent?, String> {
+  val cfg = botConfigClone(this.cfg)
+  var gw = this.gateway.share()
+  val rest = this.rest.share()
+  var selfU = this.selfUser.share()
+  var run = this.running
+  this = botPlaceholder()
+
+  val stepRes = gw.step(net, rng, clock, cfg.pollSliceMs)
+  when (stepRes) {
+    is Ok -> {
+      val evOpt = stepRes.value.share()
+      if (evOpt != null) {
+        val ev: GatewayEvent = evOpt
+        when (ev) {
+          is GatewayEvent.Ready -> {
+            selfU = ev.ready.user.share()
+          }
+          else -> {}
+        }
+        this = DiscordBot(cfg, gw, rest, selfU, run)
+        return Ok(ev)
+      }
+      this = DiscordBot(cfg, gw, rest, selfU, run)
+      Ok(null)
+    }
+    is Err -> {
+      if (gw.state() == GatewayState.ClosedFatal) {
+        run = false
+      }
+      this = DiscordBot(cfg, gw, rest, selfU, run)
+      Err(stepRes.error.share())
+    }
+  }
+}
+
+// Gracefully disconnect from the Gateway (RFC 6455 Close 1000) and mark the bot stopped.
+fun DiscordBot.shutdown(&mut this, net: &mut Net, rng: &mut Rng) {
+  val cfg = botConfigClone(this.cfg)
+  var gw = this.gateway.share()
+  val rest = this.rest.share()
+  val selfU = this.selfUser.share()
+  this = botPlaceholder()
+
+  gw.disconnect(net, rng)
+  this = DiscordBot(cfg, gw, rest, selfU, false)
+}
+
+// ---- Lifecycle (Suspend Async) ------------------------------------------------------------
+
+// Connect to the Discord Gateway asynchronously (`suspend`), discovering `/gateway/bot` if enabled.
+suspend fun DiscordBot.connectAsync(
+  &mut this,
+  net: &mut Net,
+  rng: &mut Rng,
+  clock: &mut Clock
+): Result<Bool, String> {
+  val cfg = botConfigClone(this.cfg)
+  var gw = this.gateway.share()
+  var rest = this.rest.share()
+  val selfU = this.selfUser.share()
+  var run = this.running
+  this = botPlaceholder()
+
+  val defaultGw = DISCORD_GATEWAY_URL
+  if (cfg.autoDiscoverGateway && cfg.gatewayUrl == defaultGw) {
+    val discRes = rest.getGatewayBotAsync(net, rng, clock)
+    when (discRes) {
+      is Ok -> {
+        val discovered = normalizeGatewayUrl(discRes.value)
+        gw = botBuildGatewayClient(cfg, discovered)
+      }
+      is Err -> {
+        this = DiscordBot(cfg, gw, rest, selfU, run)
+        return Err("failed to discover Discord gateway URL: ${discRes.error}")
+      }
+    }
+  }
+
+  val cr = gw.connectAsync(net, rng, clock)
+  when (cr) {
+    is Ok -> {
+      run = true
+      this = DiscordBot(cfg, gw, rest, selfU, run)
+      Ok(cr.value)
+    }
+    is Err -> {
+      this = DiscordBot(cfg, gw, rest, selfU, run)
+      Err(cr.error.share())
+    }
+  }
+}
+
+// Step the Gateway client asynchronously (`suspend`) by `cfg.pollSliceMs`, caching `selfUser` on Ready.
+suspend fun DiscordBot.nextEventAsync(
+  &mut this,
+  net: &mut Net,
+  rng: &mut Rng,
+  clock: &mut Clock
+): Result<GatewayEvent?, String> {
+  val cfg = botConfigClone(this.cfg)
+  var gw = this.gateway.share()
+  val rest = this.rest.share()
+  var selfU = this.selfUser.share()
+  var run = this.running
+  this = botPlaceholder()
+
+  val stepRes = gw.stepAsync(net, rng, clock, cfg.pollSliceMs)
+  when (stepRes) {
+    is Ok -> {
+      val evOpt = stepRes.value.share()
+      if (evOpt != null) {
+        val ev: GatewayEvent = evOpt
+        when (ev) {
+          is GatewayEvent.Ready -> {
+            selfU = ev.ready.user.share()
+          }
+          else -> {}
+        }
+        this = DiscordBot(cfg, gw, rest, selfU, run)
+        return Ok(ev)
+      }
+      this = DiscordBot(cfg, gw, rest, selfU, run)
+      Ok(null)
+    }
+    is Err -> {
+      if (gw.state() == GatewayState.ClosedFatal) {
+        run = false
+      }
+      this = DiscordBot(cfg, gw, rest, selfU, run)
+      Err(stepRes.error.share())
+    }
+  }
+}
+
+// Gracefully disconnect from the Gateway asynchronously (`suspend`) and mark the bot stopped.
+suspend fun DiscordBot.shutdownAsync(&mut this, net: &mut Net, rng: &mut Rng) {
+  val cfg = botConfigClone(this.cfg)
+  var gw = this.gateway.share()
+  val rest = this.rest.share()
+  val selfU = this.selfUser.share()
+  this = botPlaceholder()
+
+  gw.disconnectAsync(net, rng)
+  this = DiscordBot(cfg, gw, rest, selfU, false)
+}
+
+// ---- REST Messaging, Reactions & Slash Commands -------------------------------------------
+
+// Reply to `msg` in its channel with a message reference (`replyTo(msg.id)`).
+fun DiscordBot.reply(
+  &mut this,
+  net: &mut Net,
+  rng: &mut Rng,
+  clock: &mut Clock,
+  msg: &Message,
+  text: &String
+): Result<Message, String> {
+  val cfg = botConfigClone(this.cfg)
+  val gw = this.gateway.share()
+  var rest = this.rest.share()
+  val selfU = this.selfUser.share()
+  val run = this.running
+  this = botPlaceholder()
+
+  val params = messageBuilder().withContent(text).replyTo(msg.id)
+  val res = rest.sendMessage(net, rng, clock, msg.channelId, params)
+  this = DiscordBot(cfg, gw, rest, selfU, run)
+  res
+}
+
+// Reply to `msg` in its channel with a rich `Embed` and message reference (`replyTo(msg.id)`).
+fun DiscordBot.replyEmbed(
+  &mut this,
+  net: &mut Net,
+  rng: &mut Rng,
+  clock: &mut Clock,
+  msg: &Message,
+  e: Embed
+): Result<Message, String> {
+  val cfg = botConfigClone(this.cfg)
+  val gw = this.gateway.share()
+  var rest = this.rest.share()
+  val selfU = this.selfUser.share()
+  val run = this.running
+  this = botPlaceholder()
+
+  val params = messageBuilder().embed(e).replyTo(msg.id)
+  val res = rest.sendMessage(net, rng, clock, msg.channelId, params)
+  this = DiscordBot(cfg, gw, rest, selfU, run)
+  res
+}
+
+// Send a plain text message to `channelId`.
+fun DiscordBot.sendText(
+  &mut this,
+  net: &mut Net,
+  rng: &mut Rng,
+  clock: &mut Clock,
+  channelId: Snowflake,
+  text: &String
+): Result<Message, String> {
+  val cfg = botConfigClone(this.cfg)
+  val gw = this.gateway.share()
+  var rest = this.rest.share()
+  val selfU = this.selfUser.share()
+  val run = this.running
+  this = botPlaceholder()
+
+  val res = rest.sendText(net, rng, clock, channelId, text)
+  this = DiscordBot(cfg, gw, rest, selfU, run)
+  res
+}
+
+// Send a single rich `Embed` message to `channelId`.
+fun DiscordBot.sendEmbed(
+  &mut this,
+  net: &mut Net,
+  rng: &mut Rng,
+  clock: &mut Clock,
+  channelId: Snowflake,
+  e: Embed
+): Result<Message, String> {
+  val cfg = botConfigClone(this.cfg)
+  val gw = this.gateway.share()
+  var rest = this.rest.share()
+  val selfU = this.selfUser.share()
+  val run = this.running
+  this = botPlaceholder()
+
+  val res = rest.sendEmbed(net, rng, clock, channelId, e)
+  this = DiscordBot(cfg, gw, rest, selfU, run)
+  res
+}
+
+// Add an emoji reaction (Unicode emoji or `name:id`) to `msg`.
+fun DiscordBot.react(
+  &mut this,
+  net: &mut Net,
+  rng: &mut Rng,
+  clock: &mut Clock,
+  msg: &Message,
+  emoji: &String
+): Result<Bool, String> {
+  val cfg = botConfigClone(this.cfg)
+  val gw = this.gateway.share()
+  var rest = this.rest.share()
+  val selfU = this.selfUser.share()
+  val run = this.running
+  this = botPlaceholder()
+
+  val res = rest.createReaction(net, rng, clock, msg.channelId, msg.id, emoji)
+  this = DiscordBot(cfg, gw, rest, selfU, run)
+  res
+}
+
+// Respond to a Discord slash command or component `Interaction`.
+fun DiscordBot.respond(
+  &mut this,
+  net: &mut Net,
+  rng: &mut Rng,
+  clock: &mut Clock,
+  interaction: &Interaction,
+  resp: &InteractionResponse
+): Result<Bool, String> {
+  val cfg = botConfigClone(this.cfg)
+  val gw = this.gateway.share()
+  var rest = this.rest.share()
+  val selfU = this.selfUser.share()
+  val run = this.running
+  this = botPlaceholder()
+
+  val res = rest.respondInteraction(net, rng, clock, interaction.id, interaction.token, resp)
+  this = DiscordBot(cfg, gw, rest, selfU, run)
+  res
+}
+
+// Register a global application slash command.
+fun DiscordBot.registerGlobalCommand(
+  &mut this,
+  net: &mut Net,
+  rng: &mut Rng,
+  clock: &mut Clock,
+  appId: Snowflake,
+  cmd: &SlashCommandDef
+): Result<String, String> {
+  val cfg = botConfigClone(this.cfg)
+  val gw = this.gateway.share()
+  var rest = this.rest.share()
+  val selfU = this.selfUser.share()
+  val run = this.running
+  this = botPlaceholder()
+
+  val res = rest.registerGlobalCommand(net, rng, clock, appId, cmd)
+  this = DiscordBot(cfg, gw, rest, selfU, run)
+  res
+}
+
+// Register a guild-scoped application slash command (instant propagation in that guild).
+fun DiscordBot.registerGuildCommand(
+  &mut this,
+  net: &mut Net,
+  rng: &mut Rng,
+  clock: &mut Clock,
+  appId: Snowflake,
+  guildId: Snowflake,
+  cmd: &SlashCommandDef
+): Result<String, String> {
+  val cfg = botConfigClone(this.cfg)
+  val gw = this.gateway.share()
+  var rest = this.rest.share()
+  val selfU = this.selfUser.share()
+  val run = this.running
+  this = botPlaceholder()
+
+  val res = rest.registerGuildCommand(net, rng, clock, appId, guildId, cmd)
+  this = DiscordBot(cfg, gw, rest, selfU, run)
+  res
+}
+
+// ---- State Queries & Message Filtering Helpers --------------------------------------------
+
+// Last measured Gateway heartbeat round-trip latency in milliseconds.
+fun DiscordBot.latencyMs(&this): U64 = this.gateway.latencyMs()
+
+// True once the Gateway session has completed Identify/Resume and is in `Ready` state.
+fun DiscordBot.isReady(&this): Bool = this.gateway.isReady()
+
+// True while the bot run flag is active.
+fun DiscordBot.isRunning(&this): Bool = this.running
+
+// Request the bot event loop to exit cleanly on its next iteration.
+fun DiscordBot.stop(&mut this) {
+  this = DiscordBot(
+    botConfigClone(this.cfg),
+    this.gateway.share(),
+    this.rest.share(),
+    this.selfUser.share(),
+    false
+  )
+}
+
+// True when `msg` was authored by this bot or any other bot account.
+fun DiscordBot.isFromSelf(&this, msg: &Message): Bool {
+  if (msg.author.bot) {
+    return true
+  }
+  val me = this.selfUser.share()
+  if (me != null && !me.id.isZero() && msg.author.id == me.id) {
+    return true
+  }
+  false
+}
+
+// Parse a prefixed command from `msg`, returning `null` for bot authors or non-matching text.
+fun DiscordBot.matchCommand(&this, msg: &Message): ParsedCommand? {
+  if (this.isFromSelf(msg)) {
+    return null
+  }
+  parsePrefixedCommand(msg.content, this.cfg.prefix)
+}

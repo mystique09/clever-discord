@@ -1,0 +1,109 @@
+import clever_discord.*
+import clever_ws.{CLOSE_NORMAL, WsMessage, wsClient}
+
+// Zero-token live smoke test against real Discord production infrastructure!
+// Zero `unsafe`, zero `extern`.
+//
+// Step 1: Calls `GET https://discord.com/api/v10/gateway` via `newPublicRestClient().getGateway(...)`
+//         (verifies pure-CleverLang TLS 1.3 + Google Trust Services WE6 P-384 + HTTP/1.1 + gzip + JSON).
+// Step 2: Opens `wss://gateway.discord.gg/?v=10&encoding=json` via `clever_ws`
+//         (verifies TLS 1.3 + Google Trust Services WE1 P-256 + RFC 6455 WSS Upgrade),
+//         reads OP 10 Hello, checks `heartbeat_interval > 0`, and closes cleanly with Close 1000.
+
+fun main(io: Io): U64 {
+  var net = io.net
+  var rng = io.rng
+  var clock = io.clock
+  var out = io.out
+  var err = io.err
+
+  out.println("Step 1: GET https://discord.com/api/v10/gateway (TLS 1.3 P-384 WE6 + HTTP/1.1 + gzip + JSON)")
+  var rest = newPublicRestClient()
+  val gwRes = rest.getGateway(net, rng, clock)
+  val discoveredUrl = when (gwRes) {
+    is Ok -> gwRes.value.share()
+    is Err -> {
+      err.println("FAIL Step 1 (REST GET /gateway): ${gwRes.error}")
+      return 1u64
+    }
+  }
+  val wsUrl = normalizeGatewayUrl(discoveredUrl)
+  out.println("PASS Step 1: discovered gateway URL = ${wsUrl}")
+
+  out.println("Step 2: WSS connect to ${wsUrl} (TLS 1.3 P-256 WE1 + RFC 6455 Upgrade)")
+  val nowSecs = clock.wallNow() / 1000000000u64
+  val connRes = wsClient(wsUrl)
+    .caAnchors(gatewayDiscordAnchors())
+    .nowSecs(nowSecs)
+    .timeoutMs(10000u64)
+    .connect(net, rng)
+
+  var conn = when (connRes) {
+    is Ok -> connRes.value.share()
+    is Err -> {
+      err.println("FAIL Step 2 (WSS connect): ${connRes.error}")
+      return 1u64
+    }
+  }
+
+  val frameRes = conn.recvMessageTimeout(net, rng, 10000u64)
+  val msgOpt = when (frameRes) {
+    is Ok -> frameRes.value.share()
+    is Err -> {
+      conn.close(net)
+      err.println("FAIL Step 2 (recv OP_HELLO): ${frameRes.error}")
+      return 1u64
+    }
+  }
+  if (msgOpt == null) {
+    conn.close(net)
+    err.println("FAIL Step 2: timed out waiting for OP_HELLO")
+    return 1u64
+  }
+
+  val msg: WsMessage = msgOpt
+  val rawHello = when (msg) {
+    is WsMessage.Text -> msg.text.share()
+    else -> {
+      conn.close(net)
+      err.println("FAIL Step 2: expected Text WebSocket frame for OP_HELLO")
+      return 1u64
+    }
+  }
+
+  val envRes = decodeGatewayEnvelope(rawHello)
+  val env = when (envRes) {
+    is Ok -> envRes.value.share()
+    is Err -> {
+      conn.close(net)
+      err.println("FAIL Step 2 (decodeGatewayEnvelope): ${envRes.error}")
+      return 1u64
+    }
+  }
+  if (env.op != OP_HELLO) {
+    conn.close(net)
+    err.println("FAIL Step 2: expected OP_HELLO (10), got op=${env.op}")
+    return 1u64
+  }
+
+  val hbRes = decodeHelloIntervalMs(env.dataJson)
+  val intervalMs = when (hbRes) {
+    is Ok -> hbRes.value
+    is Err -> {
+      conn.close(net)
+      err.println("FAIL Step 2 (decodeHelloIntervalMs): ${hbRes.error}")
+      return 1u64
+    }
+  }
+  if (intervalMs == 0u64) {
+    conn.close(net)
+    err.println("FAIL Step 2: heartbeat_interval must be > 0")
+    return 1u64
+  }
+
+  val _ = conn.sendClose(net, rng, CLOSE_NORMAL, "probe complete")
+  conn.close(net)
+
+  out.println("LIVE DISCORD PROBE PASSED (heartbeat_interval=${intervalMs}ms)")
+  0u64
+}

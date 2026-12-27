@@ -1,0 +1,185 @@
+import clever_discord.*
+
+// Discord Slash Command bot example built with `clever-discord` (0 unsafe, 0 extern).
+//
+// Environment variables:
+//   DISCORD_TOKEN     - Bot token from the Discord Developer Portal (required)
+//   DISCORD_APP_ID    - Discord Application ID Snowflake (required)
+//   DISCORD_GUILD_ID  - Optional Guild ID Snowflake for instant guild-scoped registration
+//                       (registers globally when omitted)
+//
+// Registered commands:
+//   /hello [name]              - Greets `name` (or caller) with a rich Embed
+//   /echo <text> [ephemeral]   - Echoes `text` back (ephemerally when `ephemeral` is true)
+
+private fun readEnvString(args: &Args, name: &Bytes): String? {
+  val b = args.env(name) ?: return null
+  val s = String.fromUtf8(b) ?: return null
+  if (s.utf8.len == 0u64) { return null }
+  s
+}
+
+private fun registerCmd(
+  bot: &mut DiscordBot,
+  net: &mut Net,
+  rng: &mut Rng,
+  clock: &mut Clock,
+  appId: Snowflake,
+  guildIdOpt: Snowflake?,
+  cmd: &SlashCommandDef
+): Result<String, String> {
+  if (guildIdOpt != null) {
+    val gid: Snowflake = guildIdOpt
+    return bot.registerGuildCommand(net, rng, clock, appId, gid, cmd)
+  }
+  bot.registerGlobalCommand(net, rng, clock, appId, cmd)
+}
+
+partial fun main(io: Io): U64 {
+  var net = io.net
+  var rng = io.rng
+  var clock = io.clock
+  var out = io.out
+  var err = io.err
+  val args = io.args
+
+  val token = readEnvString(args, b"DISCORD_TOKEN")
+  if (token == null) {
+    err.println("error: set DISCORD_TOKEN environment variable")
+    return 1u64
+  }
+  val appIdStr = readEnvString(args, b"DISCORD_APP_ID")
+  if (appIdStr == null) {
+    err.println("error: set DISCORD_APP_ID environment variable")
+    return 1u64
+  }
+  val appIdRes = parseSnowflake(appIdStr)
+  val appId = when (appIdRes) {
+    is Ok -> appIdRes.value
+    is Err -> {
+      err.println("error: invalid DISCORD_APP_ID (${appIdRes.error})")
+      return 1u64
+    }
+  }
+
+  var guildIdOpt: Snowflake? = null
+  val guildIdStr = readEnvString(args, b"DISCORD_GUILD_ID")
+  if (guildIdStr != null) {
+    val gRes = parseSnowflake(guildIdStr)
+    when (gRes) {
+      is Ok -> { guildIdOpt = gRes.value }
+      is Err -> {
+        err.println("error: invalid DISCORD_GUILD_ID (${gRes.error})")
+        return 1u64
+      }
+    }
+  }
+
+  val version = CLEVER_DISCORD_VERSION
+  var bot = discordBot(token)
+    .intents(INTENT_GUILDS)
+    .watching("slash commands")
+    .build()
+
+  val helloCmd = slashCommand("hello", "Send a friendly Embed greeting")
+    .stringOption("name", "Optional name to greet", false)
+
+  val echoCmd = slashCommand("echo", "Echo text back to the channel")
+    .stringOption("text", "Text to echo back", true)
+    .boolOption("ephemeral", "Only show the reply to you", false)
+
+  val scopeLabel = if (guildIdOpt != null) { "guild" } else { "global" }
+  out.println("Registering /hello and /echo (${scopeLabel})...")
+
+  val regHello = registerCmd(bot, net, rng, clock, appId, guildIdOpt, helloCmd)
+  when (regHello) {
+    is Ok -> out.println("Registered /hello successfully.")
+    is Err -> {
+      err.println("Failed to register /hello: ${regHello.error}")
+      return 1u64
+    }
+  }
+
+  val regEcho = registerCmd(bot, net, rng, clock, appId, guildIdOpt, echoCmd)
+  when (regEcho) {
+    is Ok -> out.println("Registered /echo successfully.")
+    is Err -> {
+      err.println("Failed to register /echo: ${regEcho.error}")
+      return 1u64
+    }
+  }
+
+  net.trapSignals()
+  out.println("Connecting to Discord Gateway v10...")
+  val connRes = bot.connect(net, rng, clock)
+  when (connRes) {
+    is Ok -> {}
+    is Err -> {
+      err.println("Failed to connect: ${connRes.error}")
+      return 1u64
+    }
+  }
+
+  while (bot.isRunning() && net.stopped() == 0u64) {
+    val evRes = bot.nextEvent(net, rng, clock)
+    when (evRes) {
+      is Err -> {
+        err.println("Gateway error: ${evRes.error}")
+        break
+      }
+      is Ok -> {
+        val evOpt = evRes.value.share()
+        if (evOpt != null) {
+          val ev: GatewayEvent = evOpt
+          when (ev) {
+            is GatewayEvent.Ready -> {
+              val r = ev.ready.share()
+              out.println("Slash bot ready as ${r.user.username} (ID: ${r.user.id.toString()}) in ${r.guildCount} guilds.")
+            }
+            is GatewayEvent.Resumed -> {
+              out.println("Gateway session resumed.")
+            }
+            is GatewayEvent.InteractionCreate -> {
+              val inter = ev.interaction.share()
+              if (inter.kind == INTERACTION_APPLICATION_COMMAND) {
+                if (inter.commandName == "hello") {
+                  val target = inter.optionStr("name") ?: inter.user.displayName()
+                  val card = embed()
+                    .withTitle("Hello, ${target}!")
+                    .withDescription("Greetings from a pure CleverLang Discord slash bot.")
+                    .withColor(0x57F287u32)
+                    .addField("Invoked By", inter.user.displayName(), true)
+                    .addField("Gateway Latency", "${bot.latencyMs()}ms", true)
+                    .withFooter("clever-discord v${version}", "")
+                  val rr = bot.respond(net, rng, clock, inter, replyEmbed(card))
+                  when (rr) {
+                    is Ok -> {}
+                    is Err -> err.println("respond /hello failed: ${rr.error}")
+                  }
+                } else if (inter.commandName == "echo") {
+                  val text = inter.optionStr("text") ?: "(empty)"
+                  val isEphemeral = inter.optionBool("ephemeral") ?: false
+                  val resp = if (isEphemeral) {
+                    replyEphemeral(text)
+                  } else {
+                    replyText(text)
+                  }
+                  val rr = bot.respond(net, rng, clock, inter, resp)
+                  when (rr) {
+                    is Ok -> {}
+                    is Err -> err.println("respond /echo failed: ${rr.error}")
+                  }
+                }
+              }
+            }
+            else -> {}
+          }
+        }
+      }
+    }
+  }
+
+  out.println("Shutting down cleanly...")
+  bot.shutdown(net, rng)
+  0u64
+}

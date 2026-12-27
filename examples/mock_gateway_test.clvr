@@ -1,0 +1,502 @@
+import clever_discord.*
+import clever_ws.{CLOSE_NORMAL, WsEvent, WsMessage, wsServer}
+import std.json.{JsonKind, jsonArray, jsonBool, jsonNull, jsonNum, jsonObject, jsonStr, parseJson}
+
+// Self-contained end-to-end TCP loopback integration test for Discord Gateway v10 + DiscordBot.
+// Requires NO Discord token or internet access. Zero `unsafe`, zero `extern`.
+//
+// Runs a real `clever_ws` `WsHub` mock Discord Gateway v10 server on `127.0.0.1:0`
+// concurrently with a live `DiscordBot` (`connectAsync` / `nextEventAsync` / `shutdownAsync`):
+//   1. Server sends OP 10 Hello (heartbeat_interval = 200ms).
+//   2. Client sends OP 2 Identify -> server verifies token & intents and sends READY
+//      (session_id = "sess-test-1", resume_gateway_url = "ws://127.0.0.1:<port>").
+//   3. Client receives GatewayEvent.Ready and reports `bot.isReady() == true`.
+//   4. Client automatically sends OP 1 Heartbeat -> server replies OP 11 Heartbeat ACK
+//      -> client records heartbeat ACK count & latency.
+//   5. Server pushes MESSAGE_CREATE ("!ping") -> client parses ParsedCommand("ping", "")
+//      via `bot.matchCommand`.
+//   6. Server pushes INTERACTION_CREATE (`/hello` with option `name="CleverLang"`)
+//      -> client decodes GatewayEvent.InteractionCreate and reads `optionStr("name") == "CleverLang"`.
+//   7. Server sends OP 7 Reconnect -> client reconnects to `resume_gateway_url` -> server sends
+//      OP 10 Hello -> client sends OP 6 Resume (session_id + seq) -> server verifies & replies
+//      RESUMED -> client emits GatewayEvent.Resumed.
+//   8. Client calls `bot.shutdownAsync` -> sends RFC 6455 Close 1000 -> server verifies Close 1000.
+
+private const MOCK_TOKEN: String = "mock-gateway-test-token"
+private const MOCK_SESSION_ID: String = "sess-test-1"
+
+actor class MockGatewayCoord(var port: U64, var bound: Bool, var failed: Bool, var stopped: Bool) {
+  fun setPort(p: U64) {
+    port = p
+    bound = true
+  }
+  fun failBind() {
+    failed = true
+  }
+  fun isBound(): Bool = bound
+  fun isFailed(): Bool = failed
+  fun getPort(): U64 = port
+  fun finish() {
+    stopped = true
+  }
+  fun isStopped(): Bool = stopped
+}
+
+private fun buildHelloFrame(intervalMs: U64): String =
+  jsonObject()
+    .with("op", jsonNum(OP_HELLO.toF64()))
+    .with("d", jsonObject().with("heartbeat_interval", jsonNum(intervalMs.toF64())))
+    .stringify()
+
+private fun buildHeartbeatAckFrame(): String =
+  jsonObject()
+    .with("op", jsonNum(OP_HEARTBEAT_ACK.toF64()))
+    .with("d", jsonNull())
+    .stringify()
+
+private fun buildReconnectFrame(): String =
+  jsonObject()
+    .with("op", jsonNum(OP_RECONNECT.toF64()))
+    .with("d", jsonNull())
+    .stringify()
+
+private fun buildReadyFrame(resumeUrl: &String): String {
+  val botUser = jsonObject()
+    .with("id", jsonStr("100000000000000001"))
+    .with("username", jsonStr("CleverMockBot"))
+    .with("discriminator", jsonStr("0"))
+    .with("global_name", jsonStr("Clever Mock Bot"))
+    .with("bot", jsonBool(true))
+    .with("avatar", jsonStr(""))
+  val guilds = jsonArray().plus(jsonObject().with("id", jsonStr("200000000000000001")))
+  val sid = MOCK_SESSION_ID
+  val dObj = jsonObject()
+    .with("v", jsonNum(10.0f64))
+    .with("user", botUser)
+    .with("session_id", jsonStr(sid))
+    .with("resume_gateway_url", jsonStr(resumeUrl.share()))
+    .with("guilds", guilds)
+  jsonObject()
+    .with("op", jsonNum(OP_DISPATCH.toF64()))
+    .with("s", jsonNum(1.0f64))
+    .with("t", jsonStr("READY"))
+    .with("d", dObj)
+    .stringify()
+}
+
+private fun buildMessageCreateFrame(): String {
+  val author = jsonObject()
+    .with("id", jsonStr("300000000000000001"))
+    .with("username", jsonStr("alice"))
+    .with("discriminator", jsonStr("0"))
+    .with("global_name", jsonStr("Alice"))
+    .with("bot", jsonBool(false))
+    .with("avatar", jsonStr(""))
+  val dObj = jsonObject()
+    .with("id", jsonStr("500000000000000001"))
+    .with("channel_id", jsonStr("400000000000000001"))
+    .with("guild_id", jsonStr("200000000000000001"))
+    .with("author", author)
+    .with("content", jsonStr("!ping"))
+    .with("timestamp", jsonStr("2026-12-27T00:00:00Z"))
+    .with("tts", jsonBool(false))
+    .with("mention_everyone", jsonBool(false))
+    .with("embeds", jsonArray())
+    .with("attachments", jsonArray())
+  jsonObject()
+    .with("op", jsonNum(OP_DISPATCH.toF64()))
+    .with("s", jsonNum(2.0f64))
+    .with("t", jsonStr("MESSAGE_CREATE"))
+    .with("d", dObj)
+    .stringify()
+}
+
+private fun buildInteractionCreateFrame(): String {
+  val userObj = jsonObject()
+    .with("id", jsonStr("300000000000000001"))
+    .with("username", jsonStr("alice"))
+    .with("discriminator", jsonStr("0"))
+    .with("global_name", jsonStr("Alice"))
+    .with("bot", jsonBool(false))
+    .with("avatar", jsonStr(""))
+  val opt = jsonObject()
+    .with("name", jsonStr("name"))
+    .with("type", jsonNum(OPT_STRING.toF64()))
+    .with("value", jsonStr("CleverLang"))
+  val dataObj = jsonObject()
+    .with("name", jsonStr("hello"))
+    .with("options", jsonArray().plus(opt))
+  val dObj = jsonObject()
+    .with("id", jsonStr("600000000000000001"))
+    .with("application_id", jsonStr("100000000000000001"))
+    .with("type", jsonNum(INTERACTION_APPLICATION_COMMAND.toF64()))
+    .with("token", jsonStr("mock-interaction-token"))
+    .with("guild_id", jsonStr("200000000000000001"))
+    .with("channel_id", jsonStr("400000000000000001"))
+    .with("member", jsonObject().with("user", userObj))
+    .with("data", dataObj)
+  jsonObject()
+    .with("op", jsonNum(OP_DISPATCH.toF64()))
+    .with("s", jsonNum(3.0f64))
+    .with("t", jsonStr("INTERACTION_CREATE"))
+    .with("d", dObj)
+    .stringify()
+}
+
+private fun buildResumedFrame(): String =
+  jsonObject()
+    .with("op", jsonNum(OP_DISPATCH.toF64()))
+    .with("s", jsonNum(4.0f64))
+    .with("t", jsonStr("RESUMED"))
+    .with("d", jsonObject())
+    .stringify()
+
+private suspend fun runMockGatewayServer(
+  net: &mut Net,
+  clock: &mut Clock,
+  coord: ActorRef<MockGatewayCoord>
+): String {
+  val hubRes = wsServer()
+    .bindAddr("127.0.0.1")
+    .port(0u64)
+    .maxPayload(1048576u64)
+    .autoPong(true)
+    .listenHub(net)
+
+  var hub = when (hubRes) {
+    is Ok -> hubRes.value.share()
+    is Err -> {
+      coord.failBind()
+      return "WsHub listenHub failed: ${hubRes.error}"
+    }
+  }
+
+  val port = hub.port()
+  val resumeUrl = "ws://127.0.0.1:${port}"
+  coord.setPort(port)
+
+  val expectedTok = MOCK_TOKEN
+  val expectedSid = MOCK_SESSION_ID
+  var connCount = 0u64
+  var identifyVerified = false
+  var heartbeatsSeen = 0u64
+  var pushedEvents = false
+  var sentReconnect = false
+  var resumeVerified = false
+  var cleanClose1000 = false
+  var errMsg = ""
+
+  for (tick in 0u64 until 3000u64) {
+    val evs = hub.poll(net, 0u64)
+    for (i in 0u64 until evs.len) {
+      val ev = evs[i].share()
+      when (ev) {
+        is WsEvent.Connected -> {
+          connCount = connCount + 1u64
+          val rHello = hub.sendText(net, ev.connId, buildHelloFrame(200u64))
+          when (rHello) {
+            is Ok -> {}
+            is Err -> { errMsg = "server send OP_HELLO failed: ${rHello.error}" }
+          }
+        }
+        is WsEvent.Message -> {
+          val m = ev.msg.share()
+          when (m) {
+            is WsMessage.Text -> {
+              val envRes = decodeGatewayEnvelope(m.text)
+              when (envRes) {
+                is Err -> {
+                  errMsg = "server failed to decode gateway envelope: ${envRes.error}"
+                }
+                is Ok -> {
+                  val env = envRes.value.share()
+                  if (env.op == OP_IDENTIFY) {
+                    val dRes = parseJson(env.dataJson)
+                    when (dRes) {
+                      is Err -> { errMsg = "server failed to parse OP_IDENTIFY data" }
+                      is Ok -> {
+                        val d = dRes.value.share()
+                        val gotTok = jsonGetStr(d, "token") ?: ""
+                        val gotIntents = jsonGetU64(d, "intents") ?: 0u64
+                        if (d.kind() != JsonKind.Obj || gotTok != expectedTok || gotIntents != INTENT_DEFAULT_BOT) {
+                          errMsg = "OP_IDENTIFY mismatch: token or intents invalid"
+                        } else {
+                          identifyVerified = true
+                          val rReady = hub.sendText(net, ev.connId, buildReadyFrame(resumeUrl))
+                          when (rReady) {
+                            is Ok -> {}
+                            is Err -> { errMsg = "server send READY failed: ${rReady.error}" }
+                          }
+                        }
+                      }
+                    }
+                  } else if (env.op == OP_HEARTBEAT) {
+                    heartbeatsSeen = heartbeatsSeen + 1u64
+                    val rAck = hub.sendText(net, ev.connId, buildHeartbeatAckFrame())
+                    when (rAck) {
+                      is Ok -> {}
+                      is Err -> { errMsg = "server send HEARTBEAT_ACK failed: ${rAck.error}" }
+                    }
+                    if (identifyVerified && !pushedEvents) {
+                      pushedEvents = true
+                      val rMsg = hub.sendText(net, ev.connId, buildMessageCreateFrame())
+                      when (rMsg) {
+                        is Ok -> {}
+                        is Err -> { errMsg = "server send MESSAGE_CREATE failed: ${rMsg.error}" }
+                      }
+                      val rInt = hub.sendText(net, ev.connId, buildInteractionCreateFrame())
+                      when (rInt) {
+                        is Ok -> {}
+                        is Err -> { errMsg = "server send INTERACTION_CREATE failed: ${rInt.error}" }
+                      }
+                    } else if (pushedEvents && !sentReconnect && heartbeatsSeen >= 2u64) {
+                      sentReconnect = true
+                      val rRec = hub.sendText(net, ev.connId, buildReconnectFrame())
+                      when (rRec) {
+                        is Ok -> {}
+                        is Err -> { errMsg = "server send OP_RECONNECT failed: ${rRec.error}" }
+                      }
+                    }
+                  } else if (env.op == OP_RESUME) {
+                    val dRes = parseJson(env.dataJson)
+                    when (dRes) {
+                      is Err -> { errMsg = "server failed to parse OP_RESUME data" }
+                      is Ok -> {
+                        val d = dRes.value.share()
+                        val gotTok = jsonGetStr(d, "token") ?: ""
+                        val gotSid = jsonGetStr(d, "session_id") ?: ""
+                        val gotSeq = jsonGetU64(d, "seq") ?: 0u64
+                        if (d.kind() != JsonKind.Obj || gotTok != expectedTok || gotSid != expectedSid || gotSeq != 3u64) {
+                          errMsg = "OP_RESUME mismatch: sid=${gotSid}, seq=${gotSeq}"
+                        } else {
+                          resumeVerified = true
+                          val rRes = hub.sendText(net, ev.connId, buildResumedFrame())
+                          when (rRes) {
+                            is Ok -> {}
+                            is Err -> { errMsg = "server send RESUMED failed: ${rRes.error}" }
+                          }
+                        }
+                      }
+                    }
+                  }
+                }
+              }
+            }
+            else -> {}
+          }
+        }
+        is WsEvent.Disconnected -> {
+          if (resumeVerified && ev.code == CLOSE_NORMAL) {
+            cleanClose1000 = true
+          }
+        }
+        is WsEvent.Error -> {
+          if (!sentReconnect && !resumeVerified) {
+            errMsg = "server peer error: ${ev.reason}"
+          }
+        }
+      }
+    }
+
+    if (errMsg.utf8.len > 0u64 || cleanClose1000 || coord.isStopped()) {
+      break
+    }
+    clock.sleepMs(5u64)
+  }
+
+  hub.shutdown(net)
+
+  if (errMsg.utf8.len > 0u64) { return errMsg }
+  if (!identifyVerified) { return "server did not verify OP_IDENTIFY" }
+  if (heartbeatsSeen < 2u64) { return "server expected >= 2 heartbeats, saw ${heartbeatsSeen}" }
+  if (!pushedEvents) { return "server did not push MESSAGE_CREATE and INTERACTION_CREATE" }
+  if (!sentReconnect) { return "server did not send OP_RECONNECT" }
+  if (connCount < 2u64) { return "server expected client reconnect (connCount=${connCount})" }
+  if (!resumeVerified) { return "server did not verify OP_RESUME" }
+  if (!cleanClose1000) { return "server did not receive RFC 6455 Close 1000 after shutdown" }
+  ""
+}
+
+private suspend fun runMockBotClient(
+  net: &mut Net,
+  rng: &mut Rng,
+  clock: &mut Clock,
+  coord: ActorRef<MockGatewayCoord>
+): String {
+  var port = 0u64
+  for (waitTick in 0u64 until 400u64) {
+    if (coord.isBound()) {
+      port = coord.getPort()
+      break
+    }
+    if (coord.isFailed()) {
+      break
+    }
+    clock.sleepMs(5u64)
+  }
+  if (port == 0u64) {
+    coord.finish()
+    return "mock gateway server failed to bind ephemeral port"
+  }
+
+  val gwUrl = "ws://127.0.0.1:${port}/?v=10&encoding=json"
+  val tok = MOCK_TOKEN
+  val expectedSid = MOCK_SESSION_ID
+  var bot = discordBot(tok)
+    .intents(INTENT_DEFAULT_BOT)
+    .prefix("!")
+    .playing("mock-gateway-test")
+    .gatewayUrl(gwUrl)
+    .pollSliceMs(50u64)
+    .maxReconnectAttempts(5u64)
+    .build()
+
+  val connRes = bot.connectAsync(net, rng, clock)
+  when (connRes) {
+    is Ok -> {}
+    is Err -> {
+      coord.finish()
+      return "client connectAsync failed: ${connRes.error}"
+    }
+  }
+
+  var gotReady = false
+  var gotHeartbeatAck = false
+  var gotMessage = false
+  var gotInteraction = false
+  var gotResumed = false
+  var errMsg = ""
+
+  for (step in 0u64 until 400u64) {
+    val evRes = bot.nextEventAsync(net, rng, clock)
+    if (bot.gateway.machine.heartbeatsAcked >= 1u64) {
+      gotHeartbeatAck = true
+    }
+    when (evRes) {
+      is Err -> {
+        errMsg = "client nextEventAsync failed: ${evRes.error}"
+        break
+      }
+      is Ok -> {
+        val evOpt = evRes.value.share()
+        if (evOpt != null) {
+          val ev: GatewayEvent = evOpt
+          when (ev) {
+            is GatewayEvent.Ready -> {
+              val r = ev.ready.share()
+              if (!bot.isReady()) {
+                errMsg = "bot.isReady() was false after GatewayEvent.Ready"
+                break
+              }
+              if (r.sessionId != expectedSid) {
+                errMsg = "READY session_id mismatch: got ${r.sessionId}"
+                break
+              }
+              if (r.user.username != "CleverMockBot" || bot.selfUser.share() == null) {
+                errMsg = "READY user/selfUser caching mismatch"
+                break
+              }
+              gotReady = true
+            }
+            is GatewayEvent.MessageCreate -> {
+              val msg = ev.message.share()
+              val cmdOpt = bot.matchCommand(msg)
+              if (cmdOpt == null || cmdOpt != ParsedCommand("ping", "")) {
+                errMsg = "bot.matchCommand failed for '!ping'"
+                break
+              }
+              if (bot.gateway.machine.heartbeatsAcked < 1u64) {
+                errMsg = "expected >= 1 heartbeat ACK before MESSAGE_CREATE"
+                break
+              }
+              gotHeartbeatAck = true
+              gotMessage = true
+            }
+            is GatewayEvent.InteractionCreate -> {
+              val inter = ev.interaction.share()
+              if (inter.commandName != "hello") {
+                errMsg = "expected interaction commandName 'hello', got ${inter.commandName}"
+                break
+              }
+              val nameOpt = inter.optionStr("name")
+              if (nameOpt == null || nameOpt != "CleverLang") {
+                errMsg = "expected optionStr('name') == 'CleverLang'"
+                break
+              }
+              gotInteraction = true
+            }
+            is GatewayEvent.Resumed -> {
+              if (!bot.isReady()) {
+                errMsg = "bot.isReady() was false after GatewayEvent.Resumed"
+                break
+              }
+              gotResumed = true
+              break
+            }
+            else -> {}
+          }
+        }
+      }
+    }
+  }
+
+  bot.shutdownAsync(net, rng)
+  if (errMsg.utf8.len == 0u64) {
+    // Allow mock WsHub a brief tick to observe RFC 6455 Close 1000 before signaling stop.
+    clock.sleepMs(50u64)
+  }
+  coord.finish()
+
+  if (errMsg.utf8.len > 0u64) { return errMsg }
+  if (!gotReady) { return "client did not receive GatewayEvent.Ready" }
+  if (!gotHeartbeatAck) { return "client did not record OP_HEARTBEAT_ACK" }
+  if (!gotMessage) { return "client did not receive & parse MESSAGE_CREATE" }
+  if (!gotInteraction) { return "client did not receive & parse INTERACTION_CREATE" }
+  if (!gotResumed) { return "client did not complete OP_RECONNECT -> OP_RESUME -> RESUMED" }
+  ""
+}
+
+private data MockTestOutcome(
+  val srvErr: String,
+  val cliErr: String
+)
+
+suspend fun main(io: Io): U64 {
+  val (netSrv0, netCli0) = io.net.split()
+  var netSrv = netSrv0
+  var netCli = netCli0
+  val (clockSrv0, clockCli0) = io.clock.split()
+  var clockSrv = clockSrv0
+  var clockCli = clockCli0
+  var rngCli = io.rng
+  var out = io.out
+  var err = io.err
+
+  val coord = MockGatewayCoord(0u64, false, false, false).start()
+
+  val outcome = scope {
+    val srvTask = spawn { runMockGatewayServer(netSrv, clockSrv, coord) }
+    val cliTask = spawn { runMockBotClient(netCli, rngCli, clockCli, coord) }
+    MockTestOutcome(srvTask.await(), cliTask.await())
+  }
+  val srvErr = outcome.srvErr.share()
+  val cliErr = outcome.cliErr.share()
+
+  if (cliErr.utf8.len > 0u64) {
+    err.println("FAIL (client): ${cliErr}")
+    if (srvErr.utf8.len > 0u64) {
+      err.println("FAIL (server): ${srvErr}")
+    }
+    return 1u64
+  }
+  if (srvErr.utf8.len > 0u64) {
+    err.println("FAIL (server): ${srvErr}")
+    return 1u64
+  }
+
+  out.println("PASS: OP_HELLO -> OP_IDENTIFY -> READY -> OP_HEARTBEAT/ACK")
+  out.println("PASS: MESSAGE_CREATE (!ping) + INTERACTION_CREATE (/hello name=CleverLang)")
+  out.println("PASS: OP_RECONNECT -> OP_RESUME -> RESUMED -> Close 1000")
+  out.println("ALL MOCK GATEWAY TESTS PASSED")
+  0u64
+}
