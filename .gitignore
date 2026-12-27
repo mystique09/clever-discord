@@ -2,6 +2,7 @@
 /target/
 *.exe
 *.c
+!examples/windows/win_host.c
 *.o
 *.obj
 *.pdb

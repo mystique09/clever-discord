@@ -121,7 +121,15 @@ DISCORD_TOKEN="your-bot-token" DISCORD_APP_ID="123456789012345678" DISCORD_GUILD
 
 On **Windows**:
 - `clever check` and `clever test` run natively with full type-checking, effect checking, and property-based law testing (see [Verification](#verification) below).
-- CleverLang `0.4.3`'s bundled `clever_io.c` native network runtime targets **POSIX** (`arpa/inet.h` — Linux / macOS / WSL2), so running `clever c <file> --exe` directly on native Windows will fail during C compilation on `<arpa/inet.h>`. To run native bot executables on a Windows machine, build inside **WSL2 / Linux** (or emit host-capability C via `clever c <file> -o out.c --caps=host` and link with a Winsock2 host harness). Cross-compiling with `--platform linux-x86_64` requires a prebuilt Linux target pack in your CleverLang installation.
+- CleverLang `0.4.3`'s bundled `clever_io.c` native network runtime targets **POSIX** (`<arpa/inet.h>` — Linux / macOS / WSL2), so `clever c <file> --exe` builds inside WSL2/Linux/macOS.
+- To build and run native Windows `.exe` binaries without WSL2, use the included Winsock2 host shim in [`examples/windows/`](examples/windows/README.md):
+
+```powershell
+clever c examples/ping_bot.clvr --caps=host -o ping_bot.c
+clang -std=c11 -O2 ping_bot.c examples/windows/win_host.c -lws2_32 -lbcrypt -o ping_bot.exe
+$env:DISCORD_TOKEN = "your-bot-token"
+.\ping_bot.exe
+```
 
 ## Verification
 
@@ -159,6 +167,7 @@ clever test src/laws.clvr --n 100
 | `vendor/tls13_p384/` | Vendored pure-CleverLang TLS 1.3 engine extended with ECDSA P-384 (`secp384r1` + SHA-384) for Discord's `WE6` CA |
 | `docs/notes/vendored-tls-p384.md` | Engineering note explaining why `tls13_p384` is vendored, Discord's live CA chains, and the upstream removal plan |
 | `examples/` | Runnable `ping_bot.clvr`, `slash_bot.clvr`, `mock_gateway_test.clvr`, and `live_discord_probe.clvr` |
+| `examples/windows/` | Optional native Windows Winsock2/BCrypt `--caps=host` shim (`win_host.c`) and PowerShell/Nushell build guide |
 
 ## License
 
