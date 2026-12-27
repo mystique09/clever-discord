@@ -1,0 +1,1982 @@
+package clever_discord
+
+import clever_ws.{
+  CLOSE_NORMAL,
+  WsConn,
+  WsMessage,
+  wsClient
+}
+import std.strings.stringBuilder
+
+// Pure-CleverLang Discord Gateway v10 sans-I/O protocol state machine (`GatewayMachine`)
+// and live WebSocket client (`GatewayClient`, sync + `suspend` async) over `clever_ws`.
+
+// ---- Gateway Constants --------------------------------------------------------------------
+
+const DISCORD_GATEWAY_URL: String = "wss://gateway.discord.gg/?v=10&encoding=json"
+const GATEWAY_BACKOFF_BASE_MS: U64 = 1000u64
+const GATEWAY_BACKOFF_MAX_MS: U64 = 30000u64
+
+const GATEWAY_DEFAULT_CONNECT_TIMEOUT_MS: U64 = 15000u64
+const GATEWAY_DEFAULT_POLL_SLICE_MS: U64 = 250u64
+const GATEWAY_DEFAULT_MAX_PAYLOAD_BYTES: U64 = 16777216u64
+const GATEWAY_DEFAULT_MAX_RECONNECT_ATTEMPTS: U64 = 10u64
+
+private const GATEWAY_MIN_JITTER_PERMILLE: U64 = 100u64
+private const GATEWAY_MAX_JITTER_PERMILLE: U64 = 1000u64
+private const GATEWAY_DEFAULT_OS: String = "clever"
+private const GATEWAY_DEFAULT_LIB: String = "clever-discord"
+
+// ---- Gateway State & Actions --------------------------------------------------------------
+
+@derive(Eq, Show)
+enum GatewayState {
+  Disconnected,
+  Connecting,
+  WaitingHello,
+  Identifying,
+  Resuming,
+  Ready,
+  Reconnecting,
+  ClosedFatal
+}
+
+@derive(Eq)
+enum GatewayAction {
+  SendJson(val payload: String),
+  EmitEvent(val event: GatewayEvent),
+  Reconnect(val url: String, val resume: Bool, val backoffMs: U64),
+  FatalError(val code: U16, val reason: String)
+}
+
+// ---- Pure Helpers -------------------------------------------------------------------------
+
+private fun gwSatAddU64(a: U64, b: U64): U64 {
+  val max = 0xFFFF_FFFF_FFFF_FFFFu64
+  if (b > max - a) { max } else { a + b }
+}
+
+// Exponential reconnect backoff: `1000 * 2^attempt` ms capped at `30000u64` ms.
+// Safe against shift overflow for any `U64` attempt counter.
+fun gatewayBackoffMs(attempt: U64): U64 {
+  if (attempt >= 5u64) {
+    return GATEWAY_BACKOFF_MAX_MS
+  }
+  val ms = GATEWAY_BACKOFF_BASE_MS << attempt
+  if (ms > GATEWAY_BACKOFF_MAX_MS) { GATEWAY_BACKOFF_MAX_MS } else { ms }
+}
+
+private fun gwFindByte(b: &Bytes, from: U64, needle: U8): U64 {
+  var i = from
+  while (i < b.len) decreases (b.len - i) {
+    if (b[i] == needle) { return i }
+    i = i + 1u64
+  }
+  b.len
+}
+
+private fun gwFindSchemeEnd(b: &Bytes): U64? {
+  if (b.len < 3u64) { return null }
+  var i = 0u64
+  val limit = b.len - 2u64
+  while (i < limit) decreases (limit - i) {
+    if (b[i] == 58u8 && b[i + 1u64] == 47u8 && b[i + 2u64] == 47u8) {
+      return i + 3u64
+    }
+    i = i + 1u64
+  }
+  null
+}
+
+private fun gwQueryHasVersionParam(b: &Bytes, queryStart: U64): Bool {
+  var pos = queryStart
+  while (pos < b.len) decreases (b.len - pos) {
+    val amp = gwFindByte(b, pos, 38u8)
+    if (pos + 2u64 <= amp && b[pos] == 118u8 && b[pos + 1u64] == 61u8) {
+      return true
+    }
+    pos = if (amp < b.len) { amp + 1u64 } else { b.len }
+  }
+  false
+}
+
+// Ensure Discord Gateway v10 query parameters (`v=10&encoding=json`) are attached cleanly.
+// - Leaves URLs that already contain a `v=` query parameter intact.
+// - Handles trailing `/` cleanly (no duplicate slashes).
+// - Falls back to `DISCORD_GATEWAY_URL` if `url` is empty.
+fun normalizeGatewayUrl(url: &String): String {
+  val b = url.utf8
+  if (b.len == 0u64) {
+    return DISCORD_GATEWAY_URL
+  }
+
+  val qPos = gwFindByte(b, 0u64, 63u8)
+  if (qPos < b.len) {
+    if (gwQueryHasVersionParam(b, qPos + 1u64)) {
+      return url.share()
+    }
+    var sb = stringBuilder()
+    sb.add(url)
+    if (qPos + 1u64 == b.len || b[b.len - 1u64] == 38u8) {
+      sb.add("v=10&encoding=json")
+    } else {
+      sb.add("&v=10&encoding=json")
+    }
+    return sb.build()
+  }
+
+  if (b[b.len - 1u64] == 47u8) {
+    var sb = stringBuilder()
+    sb.add(url)
+    sb.add("?v=10&encoding=json")
+    return sb.build()
+  }
+
+  val schemeEnd = gwFindSchemeEnd(b)
+  val pathSearchStart = if (schemeEnd != null) { schemeEnd } else { 0u64 }
+  val slashPos = gwFindByte(b, pathSearchStart, 47u8)
+  var sb = stringBuilder()
+  sb.add(url)
+  if (slashPos < b.len) {
+    sb.add("?v=10&encoding=json")
+  } else {
+    sb.add("/?v=10&encoding=json")
+  }
+  sb.build()
+}
+
+private fun gwClampJitter(jitterPermille: U64): U64 =
+  if (jitterPermille < GATEWAY_MIN_JITTER_PERMILLE) {
+    GATEWAY_MIN_JITTER_PERMILLE
+  } else if (jitterPermille > GATEWAY_MAX_JITTER_PERMILLE) {
+    GATEWAY_MAX_JITTER_PERMILLE
+  } else {
+    jitterPermille
+  }
+
+// Overflow-free exact floor(`interval * jitter / 1000`) for `jitter <= 1000`.
+private fun gwScaledJitterMs(intervalMs: U64, jitterPermille: U64): U64 {
+  val q = intervalMs / 1000u64
+  val r = intervalMs % 1000u64
+  gwSatAddU64(q * jitterPermille, (r * jitterPermille) / 1000u64)
+}
+
+private fun gwHeartbeatActiveState(st: GatewayState): Bool =
+  st == GatewayState.Identifying ||
+    st == GatewayState.Resuming ||
+    st == GatewayState.Ready
+
+// ---- Pure Sans-I/O Gateway v10 State Machine ----------------------------------------------
+
+data GatewayMachine(
+  val state: GatewayState,
+  val token: BotToken,
+  val intents: U64,
+  val osName: String,
+  val libName: String,
+  val presence: PresenceConfig?,
+  val baseGatewayUrl: String,
+  val resumeGatewayUrl: String,
+  val sessionId: String,
+  val lastSeq: U64?,
+  val wantResume: Bool,
+  val heartbeatIntervalMs: U64,
+  val lastHeartbeatSentMs: U64,
+  val nextHeartbeatDueMs: U64,
+  val heartbeatAckPending: Bool,
+  val lastLatencyMs: U64,
+  val reconnectAttempt: U64,
+  val heartbeatsSent: U64,
+  val heartbeatsAcked: U64
+)
+
+private fun gwMachineClone(m: &GatewayMachine): GatewayMachine =
+  GatewayMachine(
+    m.state,
+    BotToken(m.token.raw.share()),
+    m.intents,
+    m.osName.share(),
+    m.libName.share(),
+    m.presence.share(),
+    m.baseGatewayUrl.share(),
+    m.resumeGatewayUrl.share(),
+    m.sessionId.share(),
+    m.lastSeq,
+    m.wantResume,
+    m.heartbeatIntervalMs,
+    m.lastHeartbeatSentMs,
+    m.nextHeartbeatDueMs,
+    m.heartbeatAckPending,
+    m.lastLatencyMs,
+    m.reconnectAttempt,
+    m.heartbeatsSent,
+    m.heartbeatsAcked
+  )
+
+private fun gwMachineSetState(m: &GatewayMachine, st: GatewayState): GatewayMachine =
+  GatewayMachine(
+    st,
+    BotToken(m.token.raw.share()),
+    m.intents,
+    m.osName.share(),
+    m.libName.share(),
+    m.presence.share(),
+    m.baseGatewayUrl.share(),
+    m.resumeGatewayUrl.share(),
+    m.sessionId.share(),
+    m.lastSeq,
+    m.wantResume,
+    m.heartbeatIntervalMs,
+    m.lastHeartbeatSentMs,
+    m.nextHeartbeatDueMs,
+    m.heartbeatAckPending,
+    m.lastLatencyMs,
+    m.reconnectAttempt,
+    m.heartbeatsSent,
+    m.heartbeatsAcked
+  )
+
+// Construct a fresh sans-I/O Discord Gateway v10 state machine.
+fun newGatewayMachine(
+  token: &BotToken,
+  intents: U64,
+  baseUrl: &String,
+  presence: &PresenceConfig?
+): GatewayMachine {
+  val effectiveBase = if (baseUrl.utf8.len > 0u64) { baseUrl.share() } else { DISCORD_GATEWAY_URL }
+  GatewayMachine(
+    GatewayState.Disconnected,
+    BotToken(token.raw.share()),
+    intents,
+    GATEWAY_DEFAULT_OS,
+    GATEWAY_DEFAULT_LIB,
+    presence.share(),
+    effectiveBase,
+    "",
+    "",
+    null,
+    false,
+    0u64,
+    0u64,
+    0u64,
+    false,
+    0u64,
+    0u64,
+    0u64,
+    0u64
+  )
+}
+
+// True when this machine has both a non-empty `sessionId` and a sequence number to resume from.
+fun GatewayMachine.canResume(&this): Bool =
+  this.sessionId.utf8.len > 0u64 && this.lastSeq != null
+
+// Normalized URL to connect to when resuming (falls back to `baseGatewayUrl`).
+fun GatewayMachine.effectiveResumeUrl(&this): String =
+  if (this.resumeGatewayUrl.utf8.len > 0u64) {
+    normalizeGatewayUrl(this.resumeGatewayUrl)
+  } else {
+    normalizeGatewayUrl(this.baseGatewayUrl)
+  }
+
+// Notify the machine that the WebSocket transport connected and is awaiting OP 10 Hello.
+fun GatewayMachine.onConnected(&mut this): Buf<GatewayAction> {
+  this = GatewayMachine(
+    GatewayState.WaitingHello,
+    BotToken(this.token.raw.share()),
+    this.intents,
+    this.osName.share(),
+    this.libName.share(),
+    this.presence.share(),
+    this.baseGatewayUrl.share(),
+    this.resumeGatewayUrl.share(),
+    this.sessionId.share(),
+    this.lastSeq,
+    this.wantResume,
+    0u64,
+    this.lastHeartbeatSentMs,
+    0u64,
+    false,
+    this.lastLatencyMs,
+    this.reconnectAttempt,
+    this.heartbeatsSent,
+    this.heartbeatsAcked
+  )
+  Buf<GatewayAction>()
+}
+
+// Process one incoming Gateway JSON text frame at monotonic time `nowMs` (ms) with
+// initial heartbeat jitter `jitterPermille` (clamped to `[100, 1000]`).
+fun GatewayMachine.onTextMessage(
+  &mut this,
+  rawJson: &String,
+  nowMs: U64,
+  jitterPermille: U64
+): Buf<GatewayAction> {
+  var actions = Buf<GatewayAction>()
+  val envRes = decodeGatewayEnvelope(rawJson)
+  val env = when (envRes) {
+    is Ok -> envRes.value.share()
+    is Err -> return actions
+  }
+
+  val seqOpt = env.seq
+  if (seqOpt != null) {
+    this = GatewayMachine(
+      this.state,
+      BotToken(this.token.raw.share()),
+      this.intents,
+      this.osName.share(),
+      this.libName.share(),
+      this.presence.share(),
+      this.baseGatewayUrl.share(),
+      this.resumeGatewayUrl.share(),
+      this.sessionId.share(),
+      seqOpt,
+      this.wantResume,
+      this.heartbeatIntervalMs,
+      this.lastHeartbeatSentMs,
+      this.nextHeartbeatDueMs,
+      this.heartbeatAckPending,
+      this.lastLatencyMs,
+      this.reconnectAttempt,
+      this.heartbeatsSent,
+      this.heartbeatsAcked
+    )
+  }
+
+  if (env.op == OP_HELLO) {
+    val hbRes = decodeHelloIntervalMs(env.dataJson)
+    val interval = when (hbRes) {
+      is Ok -> hbRes.value
+      is Err -> return actions
+    }
+    val jitter = gwClampJitter(jitterPermille)
+    val delayMs = gwScaledJitterMs(interval, jitter)
+    val nextDue = gwSatAddU64(nowMs, delayMs)
+
+    val curSeq = this.lastSeq
+    if (this.wantResume && this.sessionId.utf8.len > 0u64 && curSeq != null) {
+      val resumeSeq: U64 = curSeq
+      this = GatewayMachine(
+        GatewayState.Resuming,
+        BotToken(this.token.raw.share()),
+        this.intents,
+        this.osName.share(),
+        this.libName.share(),
+        this.presence.share(),
+        this.baseGatewayUrl.share(),
+        this.resumeGatewayUrl.share(),
+        this.sessionId.share(),
+        this.lastSeq,
+        this.wantResume,
+        interval,
+        this.lastHeartbeatSentMs,
+        nextDue,
+        false,
+        this.lastLatencyMs,
+        this.reconnectAttempt,
+        this.heartbeatsSent,
+        this.heartbeatsAcked
+      )
+      actions.push(GatewayAction.SendJson(encodeResumeJson(this.token.raw, this.sessionId, resumeSeq)))
+    } else {
+      this = GatewayMachine(
+        GatewayState.Identifying,
+        BotToken(this.token.raw.share()),
+        this.intents,
+        this.osName.share(),
+        this.libName.share(),
+        this.presence.share(),
+        this.baseGatewayUrl.share(),
+        this.resumeGatewayUrl.share(),
+        this.sessionId.share(),
+        this.lastSeq,
+        false,
+        interval,
+        this.lastHeartbeatSentMs,
+        nextDue,
+        false,
+        this.lastLatencyMs,
+        this.reconnectAttempt,
+        this.heartbeatsSent,
+        this.heartbeatsAcked
+      )
+      actions.push(
+        GatewayAction.SendJson(
+          encodeIdentifyJson(this.token.raw, this.intents, this.osName, this.libName, this.presence)
+        )
+      )
+    }
+    return actions
+  }
+
+  if (env.op == OP_HEARTBEAT_ACK) {
+    val latency = if (nowMs >= this.lastHeartbeatSentMs) {
+      nowMs - this.lastHeartbeatSentMs
+    } else {
+      0u64
+    }
+    this = GatewayMachine(
+      this.state,
+      BotToken(this.token.raw.share()),
+      this.intents,
+      this.osName.share(),
+      this.libName.share(),
+      this.presence.share(),
+      this.baseGatewayUrl.share(),
+      this.resumeGatewayUrl.share(),
+      this.sessionId.share(),
+      this.lastSeq,
+      this.wantResume,
+      this.heartbeatIntervalMs,
+      this.lastHeartbeatSentMs,
+      this.nextHeartbeatDueMs,
+      false,
+      latency,
+      this.reconnectAttempt,
+      this.heartbeatsSent,
+      gwSatAddU64(this.heartbeatsAcked, 1u64)
+    )
+    return actions
+  }
+
+  if (env.op == OP_HEARTBEAT) {
+    this = GatewayMachine(
+      this.state,
+      BotToken(this.token.raw.share()),
+      this.intents,
+      this.osName.share(),
+      this.libName.share(),
+      this.presence.share(),
+      this.baseGatewayUrl.share(),
+      this.resumeGatewayUrl.share(),
+      this.sessionId.share(),
+      this.lastSeq,
+      this.wantResume,
+      this.heartbeatIntervalMs,
+      this.lastHeartbeatSentMs,
+      this.nextHeartbeatDueMs,
+      this.heartbeatAckPending,
+      this.lastLatencyMs,
+      this.reconnectAttempt,
+      gwSatAddU64(this.heartbeatsSent, 1u64),
+      this.heartbeatsAcked
+    )
+    actions.push(GatewayAction.SendJson(encodeHeartbeatJson(this.lastSeq)))
+    return actions
+  }
+
+  if (env.op == OP_DISPATCH) {
+    val evRes = decodeDispatchEvent(env.eventName, env.dataJson)
+    val ev = when (evRes) {
+      is Ok -> evRes.value.share()
+      is Err -> return actions
+    }
+    when (ev) {
+      is GatewayEvent.Ready -> {
+        val r = ev.ready.share()
+        this = GatewayMachine(
+          GatewayState.Ready,
+          BotToken(this.token.raw.share()),
+          this.intents,
+          this.osName.share(),
+          this.libName.share(),
+          this.presence.share(),
+          this.baseGatewayUrl.share(),
+          r.resumeGatewayUrl.share(),
+          r.sessionId.share(),
+          this.lastSeq,
+          false,
+          this.heartbeatIntervalMs,
+          this.lastHeartbeatSentMs,
+          this.nextHeartbeatDueMs,
+          this.heartbeatAckPending,
+          this.lastLatencyMs,
+          0u64,
+          this.heartbeatsSent,
+          this.heartbeatsAcked
+        )
+      }
+      is GatewayEvent.Resumed -> {
+        this = GatewayMachine(
+          GatewayState.Ready,
+          BotToken(this.token.raw.share()),
+          this.intents,
+          this.osName.share(),
+          this.libName.share(),
+          this.presence.share(),
+          this.baseGatewayUrl.share(),
+          this.resumeGatewayUrl.share(),
+          this.sessionId.share(),
+          this.lastSeq,
+          false,
+          this.heartbeatIntervalMs,
+          this.lastHeartbeatSentMs,
+          this.nextHeartbeatDueMs,
+          this.heartbeatAckPending,
+          this.lastLatencyMs,
+          0u64,
+          this.heartbeatsSent,
+          this.heartbeatsAcked
+        )
+      }
+      else -> {}
+    }
+    actions.push(GatewayAction.EmitEvent(ev))
+    return actions
+  }
+
+  if (env.op == OP_RECONNECT) {
+    val canRes = this.canResume()
+    val url = this.effectiveResumeUrl()
+    this = GatewayMachine(
+      GatewayState.Reconnecting,
+      BotToken(this.token.raw.share()),
+      this.intents,
+      this.osName.share(),
+      this.libName.share(),
+      this.presence.share(),
+      this.baseGatewayUrl.share(),
+      this.resumeGatewayUrl.share(),
+      this.sessionId.share(),
+      this.lastSeq,
+      canRes,
+      this.heartbeatIntervalMs,
+      this.lastHeartbeatSentMs,
+      this.nextHeartbeatDueMs,
+      false,
+      this.lastLatencyMs,
+      this.reconnectAttempt,
+      this.heartbeatsSent,
+      this.heartbeatsAcked
+    )
+    actions.push(GatewayAction.Reconnect(url, canRes, GATEWAY_BACKOFF_BASE_MS))
+    return actions
+  }
+
+  if (env.op == OP_INVALID_SESSION) {
+    val resumable = decodeInvalidSessionResumable(env.dataJson)
+    val attempt = this.reconnectAttempt
+    val nextAttempt = gwSatAddU64(attempt, 1u64)
+    val backoff = gatewayBackoffMs(attempt)
+    if (!resumable) {
+      val url = normalizeGatewayUrl(this.baseGatewayUrl)
+      this = GatewayMachine(
+        GatewayState.Reconnecting,
+        BotToken(this.token.raw.share()),
+        this.intents,
+        this.osName.share(),
+        this.libName.share(),
+        this.presence.share(),
+        this.baseGatewayUrl.share(),
+        "",
+        "",
+        null,
+        false,
+        this.heartbeatIntervalMs,
+        this.lastHeartbeatSentMs,
+        this.nextHeartbeatDueMs,
+        false,
+        this.lastLatencyMs,
+        nextAttempt,
+        this.heartbeatsSent,
+        this.heartbeatsAcked
+      )
+      actions.push(GatewayAction.Reconnect(url, false, backoff))
+    } else {
+      val canRes = this.canResume()
+      val url = if (canRes) {
+        this.effectiveResumeUrl()
+      } else {
+        normalizeGatewayUrl(this.baseGatewayUrl)
+      }
+      this = GatewayMachine(
+        GatewayState.Reconnecting,
+        BotToken(this.token.raw.share()),
+        this.intents,
+        this.osName.share(),
+        this.libName.share(),
+        this.presence.share(),
+        this.baseGatewayUrl.share(),
+        this.resumeGatewayUrl.share(),
+        this.sessionId.share(),
+        this.lastSeq,
+        canRes,
+        this.heartbeatIntervalMs,
+        this.lastHeartbeatSentMs,
+        this.nextHeartbeatDueMs,
+        false,
+        this.lastLatencyMs,
+        nextAttempt,
+        this.heartbeatsSent,
+        this.heartbeatsAcked
+      )
+      actions.push(GatewayAction.Reconnect(url, canRes, backoff))
+    }
+    return actions
+  }
+
+  actions
+}
+
+// Advance heartbeat timer to monotonic timestamp `nowMs` (ms).
+// Sends scheduled OP 1 Heartbeats and triggers a resumable reconnect on zombie connections
+// (unacknowledged prior heartbeat when the next heartbeat deadline arrives).
+fun GatewayMachine.onTick(&mut this, nowMs: U64): Buf<GatewayAction> {
+  var actions = Buf<GatewayAction>()
+  if (this.heartbeatIntervalMs == 0u64 || !gwHeartbeatActiveState(this.state)) {
+    return actions
+  }
+  if (nowMs < this.nextHeartbeatDueMs) {
+    return actions
+  }
+
+  if (this.heartbeatAckPending) {
+    val canRes = this.canResume()
+    val attempt = this.reconnectAttempt
+    val url = if (canRes) {
+      this.effectiveResumeUrl()
+    } else {
+      normalizeGatewayUrl(this.baseGatewayUrl)
+    }
+    this = GatewayMachine(
+      GatewayState.Reconnecting,
+      BotToken(this.token.raw.share()),
+      this.intents,
+      this.osName.share(),
+      this.libName.share(),
+      this.presence.share(),
+      this.baseGatewayUrl.share(),
+      this.resumeGatewayUrl.share(),
+      this.sessionId.share(),
+      this.lastSeq,
+      canRes,
+      this.heartbeatIntervalMs,
+      this.lastHeartbeatSentMs,
+      this.nextHeartbeatDueMs,
+      false,
+      this.lastLatencyMs,
+      gwSatAddU64(attempt, 1u64),
+      this.heartbeatsSent,
+      this.heartbeatsAcked
+    )
+    actions.push(GatewayAction.Reconnect(url, canRes, gatewayBackoffMs(attempt)))
+    return actions
+  }
+
+  val nextDue = gwSatAddU64(nowMs, this.heartbeatIntervalMs)
+  this = GatewayMachine(
+    this.state,
+    BotToken(this.token.raw.share()),
+    this.intents,
+    this.osName.share(),
+    this.libName.share(),
+    this.presence.share(),
+    this.baseGatewayUrl.share(),
+    this.resumeGatewayUrl.share(),
+    this.sessionId.share(),
+    this.lastSeq,
+    this.wantResume,
+    this.heartbeatIntervalMs,
+    nowMs,
+    nextDue,
+    true,
+    this.lastLatencyMs,
+    this.reconnectAttempt,
+    gwSatAddU64(this.heartbeatsSent, 1u64),
+    this.heartbeatsAcked
+  )
+  actions.push(GatewayAction.SendJson(encodeHeartbeatJson(this.lastSeq)))
+  actions
+}
+
+// Handle a Discord Gateway WebSocket Close frame according to official close code semantics.
+fun GatewayMachine.onClose(&mut this, code: U16, reason: &String): Buf<GatewayAction> {
+  var actions = Buf<GatewayAction>()
+  val kind = classifyGatewayCloseCode(code)
+  when (kind) {
+    is GatewayCloseAction.Fatal -> {
+      this = GatewayMachine(
+        GatewayState.ClosedFatal,
+        BotToken(this.token.raw.share()),
+        this.intents,
+        this.osName.share(),
+        this.libName.share(),
+        this.presence.share(),
+        this.baseGatewayUrl.share(),
+        this.resumeGatewayUrl.share(),
+        this.sessionId.share(),
+        this.lastSeq,
+        false,
+        this.heartbeatIntervalMs,
+        this.lastHeartbeatSentMs,
+        this.nextHeartbeatDueMs,
+        false,
+        this.lastLatencyMs,
+        this.reconnectAttempt,
+        this.heartbeatsSent,
+        this.heartbeatsAcked
+      )
+      actions.push(GatewayAction.FatalError(code, reason.share()))
+    }
+    is GatewayCloseAction.Reidentify -> {
+      val attempt = this.reconnectAttempt
+      val url = normalizeGatewayUrl(this.baseGatewayUrl)
+      this = GatewayMachine(
+        GatewayState.Reconnecting,
+        BotToken(this.token.raw.share()),
+        this.intents,
+        this.osName.share(),
+        this.libName.share(),
+        this.presence.share(),
+        this.baseGatewayUrl.share(),
+        "",
+        "",
+        null,
+        false,
+        this.heartbeatIntervalMs,
+        this.lastHeartbeatSentMs,
+        this.nextHeartbeatDueMs,
+        false,
+        this.lastLatencyMs,
+        gwSatAddU64(attempt, 1u64),
+        this.heartbeatsSent,
+        this.heartbeatsAcked
+      )
+      actions.push(GatewayAction.Reconnect(url, false, gatewayBackoffMs(attempt)))
+    }
+    is GatewayCloseAction.Resume -> {
+      val canRes = this.canResume()
+      val attempt = this.reconnectAttempt
+      val url = if (canRes) {
+        this.effectiveResumeUrl()
+      } else {
+        normalizeGatewayUrl(this.baseGatewayUrl)
+      }
+      this = GatewayMachine(
+        GatewayState.Reconnecting,
+        BotToken(this.token.raw.share()),
+        this.intents,
+        this.osName.share(),
+        this.libName.share(),
+        this.presence.share(),
+        this.baseGatewayUrl.share(),
+        this.resumeGatewayUrl.share(),
+        this.sessionId.share(),
+        this.lastSeq,
+        canRes,
+        this.heartbeatIntervalMs,
+        this.lastHeartbeatSentMs,
+        this.nextHeartbeatDueMs,
+        false,
+        this.lastLatencyMs,
+        gwSatAddU64(attempt, 1u64),
+        this.heartbeatsSent,
+        this.heartbeatsAcked
+      )
+      actions.push(GatewayAction.Reconnect(url, canRes, gatewayBackoffMs(attempt)))
+    }
+  }
+  actions
+}
+
+// Handle an unexpected socket/TLS drop as a resumable reconnect with exponential backoff.
+fun GatewayMachine.onTransportError(&mut this, reason: &String): Buf<GatewayAction> {
+  var actions = Buf<GatewayAction>()
+  val _ = reason.utf8.len
+  val canRes = this.canResume()
+  val attempt = this.reconnectAttempt
+  val url = if (canRes) {
+    this.effectiveResumeUrl()
+  } else {
+    normalizeGatewayUrl(this.baseGatewayUrl)
+  }
+  this = GatewayMachine(
+    GatewayState.Reconnecting,
+    BotToken(this.token.raw.share()),
+    this.intents,
+    this.osName.share(),
+    this.libName.share(),
+    this.presence.share(),
+    this.baseGatewayUrl.share(),
+    this.resumeGatewayUrl.share(),
+    this.sessionId.share(),
+    this.lastSeq,
+    canRes,
+    this.heartbeatIntervalMs,
+    this.lastHeartbeatSentMs,
+    this.nextHeartbeatDueMs,
+    false,
+    this.lastLatencyMs,
+    gwSatAddU64(attempt, 1u64),
+    this.heartbeatsSent,
+    this.heartbeatsAcked
+  )
+  actions.push(GatewayAction.Reconnect(url, canRes, gatewayBackoffMs(attempt)))
+  actions
+}
+
+// Store the updated presence on the machine and encode an OP 3 Presence Update JSON payload.
+fun GatewayMachine.updatePresenceJson(&mut this, p: &PresenceConfig): String {
+  val stored = PresenceConfig(p.status.share(), p.activityName.share(), p.activityType)
+  this = GatewayMachine(
+    this.state,
+    BotToken(this.token.raw.share()),
+    this.intents,
+    this.osName.share(),
+    this.libName.share(),
+    stored,
+    this.baseGatewayUrl.share(),
+    this.resumeGatewayUrl.share(),
+    this.sessionId.share(),
+    this.lastSeq,
+    this.wantResume,
+    this.heartbeatIntervalMs,
+    this.lastHeartbeatSentMs,
+    this.nextHeartbeatDueMs,
+    this.heartbeatAckPending,
+    this.lastLatencyMs,
+    this.reconnectAttempt,
+    this.heartbeatsSent,
+    this.heartbeatsAcked
+  )
+  encodePresenceUpdateJson(p)
+}
+
+// ---- Live GatewayClient Configuration & State ---------------------------------------------
+
+data GatewayConfig(
+  val token: BotToken,
+  val intents: U64,
+  val gatewayUrl: String,
+  val presence: PresenceConfig?,
+  val caAnchors: Buf<Bytes>,
+  val connectTimeoutMs: U64,
+  val pollSliceMs: U64,
+  val maxPayloadBytes: U64,
+  val maxReconnectAttempts: U64
+)
+
+// Create a default `GatewayConfig` targeting `DISCORD_GATEWAY_URL` with P-256 Discord anchors.
+fun defaultGatewayConfig(token: &BotToken, intents: U64): GatewayConfig =
+  GatewayConfig(
+    BotToken(token.raw.share()),
+    intents,
+    DISCORD_GATEWAY_URL,
+    null,
+    gatewayDiscordAnchors(),
+    GATEWAY_DEFAULT_CONNECT_TIMEOUT_MS,
+    GATEWAY_DEFAULT_POLL_SLICE_MS,
+    GATEWAY_DEFAULT_MAX_PAYLOAD_BYTES,
+    GATEWAY_DEFAULT_MAX_RECONNECT_ATTEMPTS
+  )
+
+fun GatewayConfig.clone(&this): GatewayConfig =
+  GatewayConfig(
+    BotToken(this.token.raw.share()),
+    this.intents,
+    this.gatewayUrl.share(),
+    this.presence.share(),
+    this.caAnchors.share(),
+    this.connectTimeoutMs,
+    this.pollSliceMs,
+    this.maxPayloadBytes,
+    this.maxReconnectAttempts
+  )
+
+fun GatewayConfig.withGatewayUrl(this, url: &String): GatewayConfig =
+  GatewayConfig(
+    BotToken(this.token.raw.share()),
+    this.intents,
+    url.share(),
+    this.presence.share(),
+    this.caAnchors.share(),
+    this.connectTimeoutMs,
+    this.pollSliceMs,
+    this.maxPayloadBytes,
+    this.maxReconnectAttempts
+  )
+
+fun GatewayConfig.withPresence(this, p: &PresenceConfig?): GatewayConfig =
+  GatewayConfig(
+    BotToken(this.token.raw.share()),
+    this.intents,
+    this.gatewayUrl.share(),
+    p.share(),
+    this.caAnchors.share(),
+    this.connectTimeoutMs,
+    this.pollSliceMs,
+    this.maxPayloadBytes,
+    this.maxReconnectAttempts
+  )
+
+fun GatewayConfig.withCaAnchors(this, anchors: &Buf<Bytes>): GatewayConfig =
+  GatewayConfig(
+    BotToken(this.token.raw.share()),
+    this.intents,
+    this.gatewayUrl.share(),
+    this.presence.share(),
+    anchors.share(),
+    this.connectTimeoutMs,
+    this.pollSliceMs,
+    this.maxPayloadBytes,
+    this.maxReconnectAttempts
+  )
+
+fun GatewayConfig.withConnectTimeoutMs(this, ms: U64): GatewayConfig =
+  GatewayConfig(
+    BotToken(this.token.raw.share()),
+    this.intents,
+    this.gatewayUrl.share(),
+    this.presence.share(),
+    this.caAnchors.share(),
+    ms,
+    this.pollSliceMs,
+    this.maxPayloadBytes,
+    this.maxReconnectAttempts
+  )
+
+fun GatewayConfig.withPollSliceMs(this, ms: U64): GatewayConfig =
+  GatewayConfig(
+    BotToken(this.token.raw.share()),
+    this.intents,
+    this.gatewayUrl.share(),
+    this.presence.share(),
+    this.caAnchors.share(),
+    this.connectTimeoutMs,
+    ms,
+    this.maxPayloadBytes,
+    this.maxReconnectAttempts
+  )
+
+fun GatewayConfig.withMaxPayloadBytes(this, bytes: U64): GatewayConfig =
+  GatewayConfig(
+    BotToken(this.token.raw.share()),
+    this.intents,
+    this.gatewayUrl.share(),
+    this.presence.share(),
+    this.caAnchors.share(),
+    this.connectTimeoutMs,
+    this.pollSliceMs,
+    bytes,
+    this.maxReconnectAttempts
+  )
+
+fun GatewayConfig.withMaxReconnectAttempts(this, n: U64): GatewayConfig =
+  GatewayConfig(
+    BotToken(this.token.raw.share()),
+    this.intents,
+    this.gatewayUrl.share(),
+    this.presence.share(),
+    this.caAnchors.share(),
+    this.connectTimeoutMs,
+    this.pollSliceMs,
+    this.maxPayloadBytes,
+    n
+  )
+
+data GatewayClient(
+  val cfg: GatewayConfig,
+  val machine: GatewayMachine,
+  val conn: WsConn?,
+  val pendingEvents: Buf<GatewayEvent>,
+  val pendingPos: U64,
+  val nextConnectUrl: String,
+  val closed: Bool,
+  val fatalError: String
+)
+
+// Construct a live `GatewayClient` from `cfg` (not yet connected; call `connect` or `connectAsync`).
+fun newGatewayClient(cfg: &GatewayConfig): GatewayClient {
+  val url = normalizeGatewayUrl(cfg.gatewayUrl)
+  val machine = newGatewayMachine(cfg.token, cfg.intents, url, cfg.presence)
+  GatewayClient(
+    cfg.clone(),
+    machine,
+    null,
+    Buf<GatewayEvent>(),
+    0u64,
+    url,
+    false,
+    ""
+  )
+}
+
+// ---- Live GatewayClient Internal Helpers --------------------------------------------------
+
+private fun gwClockNowMs(clock: &mut Clock): U64 = clock.now() / 1000000u64
+
+private fun gwClockWallSecs(clock: &mut Clock): U64 = clock.wallNow() / 1000000000u64
+
+private fun gwRandomJitterPermille(rng: &mut Rng): U64 =
+  GATEWAY_MIN_JITTER_PERMILLE + (rng.nextU64() % 901u64)
+
+// Non-spinning synchronous millisecond pause using an idle readiness poller.
+private fun gwSyncSleepMs(net: &mut Net, ms: U64) {
+  if (ms == 0u64) { return }
+  val p = net.poller()
+  if (p == 0u64 || p == fsFail) { return }
+  var ev = Bytes.zeros(16u64)
+  net.wait(p, ev, ms)
+  net.close(p)
+}
+
+private fun gwSetClientMachine(client: &mut GatewayClient, m: GatewayMachine) {
+  client = GatewayClient(
+    client.cfg.clone(),
+    m,
+    client.conn.share(),
+    client.pendingEvents.share(),
+    client.pendingPos,
+    client.nextConnectUrl.share(),
+    client.closed,
+    client.fatalError.share()
+  )
+}
+
+private fun gwSetClientUrl(client: &mut GatewayClient, url: &String) {
+  client = GatewayClient(
+    client.cfg.clone(),
+    gwMachineClone(client.machine),
+    client.conn.share(),
+    client.pendingEvents.share(),
+    client.pendingPos,
+    url.share(),
+    client.closed,
+    client.fatalError.share()
+  )
+}
+
+private fun gwSetClientFatal(client: &mut GatewayClient, errMsg: &String) {
+  val m = GatewayMachine(
+    GatewayState.ClosedFatal,
+    BotToken(client.machine.token.raw.share()),
+    client.machine.intents,
+    client.machine.osName.share(),
+    client.machine.libName.share(),
+    client.machine.presence.share(),
+    client.machine.baseGatewayUrl.share(),
+    client.machine.resumeGatewayUrl.share(),
+    client.machine.sessionId.share(),
+    client.machine.lastSeq,
+    false,
+    client.machine.heartbeatIntervalMs,
+    client.machine.lastHeartbeatSentMs,
+    client.machine.nextHeartbeatDueMs,
+    false,
+    client.machine.lastLatencyMs,
+    client.machine.reconnectAttempt,
+    client.machine.heartbeatsSent,
+    client.machine.heartbeatsAcked
+  )
+  client = GatewayClient(
+    client.cfg.clone(),
+    m,
+    null,
+    client.pendingEvents.share(),
+    client.pendingPos,
+    client.nextConnectUrl.share(),
+    true,
+    errMsg.share()
+  )
+}
+
+private fun gwPushPendingEvent(client: &mut GatewayClient, ev: GatewayEvent) {
+  val cfg = client.cfg.clone()
+  val m = gwMachineClone(client.machine)
+  val conn = client.conn.share()
+  var q = client.pendingEvents.share()
+  val pos = client.pendingPos
+  val nextUrl = client.nextConnectUrl.share()
+  val closed = client.closed
+  val fatal = client.fatalError.share()
+  client = GatewayClient(cfg.clone(), gwMachineClone(m), null, Buf<GatewayEvent>(), 0u64, "", closed, "")
+  if (pos > 0u64 && pos >= q.len) {
+    q = Buf<GatewayEvent>()
+    q.push(ev)
+    client = GatewayClient(cfg, m, conn, q, 0u64, nextUrl, closed, fatal)
+  } else {
+    q.push(ev)
+    client = GatewayClient(cfg, m, conn, q, pos, nextUrl, closed, fatal)
+  }
+}
+
+private fun gwPopPendingEvent(client: &mut GatewayClient): GatewayEvent? {
+  if (client.pendingPos >= client.pendingEvents.len) {
+    if (client.pendingEvents.len > 0u64) {
+      client = GatewayClient(
+        client.cfg.clone(),
+        gwMachineClone(client.machine),
+        client.conn.share(),
+        Buf<GatewayEvent>(),
+        0u64,
+        client.nextConnectUrl.share(),
+        client.closed,
+        client.fatalError.share()
+      )
+    }
+    return null
+  }
+  val ev = client.pendingEvents[client.pendingPos].share()
+  val nextPos = client.pendingPos + 1u64
+  if (nextPos >= client.pendingEvents.len) {
+    client = GatewayClient(
+      client.cfg.clone(),
+      gwMachineClone(client.machine),
+      client.conn.share(),
+      Buf<GatewayEvent>(),
+      0u64,
+      client.nextConnectUrl.share(),
+      client.closed,
+      client.fatalError.share()
+    )
+  } else {
+    client = GatewayClient(
+      client.cfg.clone(),
+      gwMachineClone(client.machine),
+      client.conn.share(),
+      client.pendingEvents.share(),
+      nextPos,
+      client.nextConnectUrl.share(),
+      client.closed,
+      client.fatalError.share()
+    )
+  }
+  ev
+}
+
+private fun gwCloseConn(client: &mut GatewayClient, net: &mut Net) {
+  val cOpt = client.conn.share()
+  if (cOpt != null) {
+    var c: WsConn = cOpt
+    client = GatewayClient(
+      client.cfg.clone(),
+      gwMachineClone(client.machine),
+      null,
+      client.pendingEvents.share(),
+      client.pendingPos,
+      client.nextConnectUrl.share(),
+      client.closed,
+      client.fatalError.share()
+    )
+    c.close(net)
+  }
+}
+
+private fun gwSendRawJson(
+  client: &mut GatewayClient,
+  net: &mut Net,
+  rng: &mut Rng,
+  payload: &String
+): Result<Bool, String> {
+  val cOpt = client.conn.share()
+  if (cOpt == null) {
+    return Err("gateway WebSocket is not connected")
+  }
+  var c: WsConn = cOpt
+  val cfg = client.cfg.clone()
+  val m = gwMachineClone(client.machine)
+  val q = client.pendingEvents.share()
+  val pos = client.pendingPos
+  val nextUrl = client.nextConnectUrl.share()
+  val closed = client.closed
+  val fatal = client.fatalError.share()
+  client = GatewayClient(cfg.clone(), gwMachineClone(m), null, Buf<GatewayEvent>(), 0u64, "", closed, "")
+  val res = c.sendText(net, rng, payload)
+  client = GatewayClient(cfg, m, c, q, pos, nextUrl, closed, fatal)
+  res
+}
+
+private suspend fun gwSendRawJsonAsync(
+  client: &mut GatewayClient,
+  net: &mut Net,
+  rng: &mut Rng,
+  payload: &String
+): Result<Bool, String> {
+  val cOpt = client.conn.share()
+  if (cOpt == null) {
+    return Err("gateway WebSocket is not connected")
+  }
+  var c: WsConn = cOpt
+  val cfg = client.cfg.clone()
+  val m = gwMachineClone(client.machine)
+  val q = client.pendingEvents.share()
+  val pos = client.pendingPos
+  val nextUrl = client.nextConnectUrl.share()
+  val closed = client.closed
+  val fatal = client.fatalError.share()
+  client = GatewayClient(cfg.clone(), gwMachineClone(m), null, Buf<GatewayEvent>(), 0u64, "", closed, "")
+  val res = c.sendTextAsync(net, rng, payload)
+  client = GatewayClient(cfg, m, c, q, pos, nextUrl, closed, fatal)
+  res
+}
+
+private fun gwEffectiveSliceMs(client: &GatewayClient, clock: &mut Clock, waitMs: U64): U64 {
+  var sliceMs = if (waitMs > 0u64) { waitMs } else { client.cfg.pollSliceMs }
+  if (sliceMs == 0u64) { sliceMs = GATEWAY_DEFAULT_POLL_SLICE_MS }
+  if (client.machine.heartbeatIntervalMs > 0u64 && gwHeartbeatActiveState(client.machine.state)) {
+    val curMs = gwClockNowMs(clock)
+    if (client.machine.nextHeartbeatDueMs <= curMs) {
+      sliceMs = 1u64
+    } else {
+      val untilHb = client.machine.nextHeartbeatDueMs - curMs
+      if (untilHb < sliceMs) {
+        sliceMs = untilHb
+      }
+    }
+  }
+  sliceMs
+}
+
+private fun gwClosedErrorString(client: &GatewayClient): String =
+  if (client.fatalError.utf8.len > 0u64) {
+    client.fatalError.share()
+  } else {
+    "gateway client is closed"
+  }
+
+// ---- Live GatewayClient Sync API ----------------------------------------------------------
+
+// Open the WebSocket connection to `nextConnectUrl` (with TLS 1.3 anchors and current wall clock)
+// and transition `GatewayMachine` into `WaitingHello`.
+fun GatewayClient.connect(
+  &mut this,
+  net: &mut Net,
+  rng: &mut Rng,
+  clock: &mut Clock
+): Result<Bool, String> {
+  if (this.closed || this.machine.state == GatewayState.ClosedFatal) {
+    return Err(gwClosedErrorString(this))
+  }
+  gwCloseConn(this, net)
+
+  val targetUrl = normalizeGatewayUrl(this.nextConnectUrl)
+  this = GatewayClient(
+    this.cfg.clone(),
+    gwMachineSetState(this.machine, GatewayState.Connecting),
+    null,
+    this.pendingEvents.share(),
+    this.pendingPos,
+    targetUrl.share(),
+    this.closed,
+    this.fatalError.share()
+  )
+
+  val wallSecs = gwClockWallSecs(clock)
+  val connRes = wsClient(targetUrl)
+    .caAnchors(this.cfg.caAnchors)
+    .nowSecs(wallSecs)
+    .maxPayload(this.cfg.maxPayloadBytes)
+    .timeoutMs(this.cfg.connectTimeoutMs)
+    .connect(net, rng)
+
+  val conn = when (connRes) {
+    is Ok -> connRes.value.share()
+    is Err -> {
+      val mDisc = gwMachineSetState(this.machine, GatewayState.Disconnected)
+      gwSetClientMachine(this, mDisc)
+      return Err("gateway connect failed (${targetUrl}): ${connRes.error}")
+    }
+  }
+
+  var m = gwMachineClone(this.machine)
+  val _ = m.onConnected()
+  this = GatewayClient(
+    this.cfg.clone(),
+    m,
+    conn,
+    this.pendingEvents.share(),
+    this.pendingPos,
+    targetUrl,
+    false,
+    this.fatalError.share()
+  )
+  Ok(true)
+}
+
+private fun gwReconnectLoop(
+  client: &mut GatewayClient,
+  net: &mut Net,
+  rng: &mut Rng,
+  clock: &mut Clock,
+  initialUrl: &String,
+  initialBackoffMs: U64
+): Result<Bool, String> {
+  gwCloseConn(client, net)
+  var targetUrl = normalizeGatewayUrl(initialUrl)
+  var backoffMs = initialBackoffMs
+  val maxAttempts = client.cfg.maxReconnectAttempts
+  val budget = gwSatAddU64(maxAttempts, 2u64)
+
+  for (step in 0u64 until budget) {
+    if (client.machine.reconnectAttempt > maxAttempts) {
+      val errMsg = "exceeded maximum gateway reconnect attempts ($maxAttempts)"
+      gwSetClientFatal(client, errMsg)
+      return Err(errMsg)
+    }
+
+    gwSetClientUrl(client, targetUrl)
+    if (backoffMs > 0u64) {
+      gwSyncSleepMs(net, backoffMs)
+    }
+
+    val connRes = client.connect(net, rng, clock)
+    when (connRes) {
+      is Ok -> return Ok(true)
+      is Err -> {
+        var m = gwMachineClone(client.machine)
+        val retryActions = m.onTransportError(connRes.error)
+        gwSetClientMachine(client, m)
+        var nextUrl = targetUrl.share()
+        var nextWait = gatewayBackoffMs(client.machine.reconnectAttempt)
+        for (i in 0u64 until retryActions.len) {
+          val act = retryActions[i].share()
+          when (act) {
+            is GatewayAction.Reconnect -> {
+              nextUrl = normalizeGatewayUrl(act.url)
+              nextWait = act.backoffMs
+            }
+            else -> {}
+          }
+        }
+        targetUrl = nextUrl
+        backoffMs = nextWait
+      }
+    }
+  }
+
+  val errMsg = "exceeded maximum gateway reconnect attempts ($maxAttempts)"
+  gwSetClientFatal(client, errMsg)
+  Err(errMsg)
+}
+
+private fun gwExecuteActions(
+  client: &mut GatewayClient,
+  net: &mut Net,
+  rng: &mut Rng,
+  clock: &mut Clock,
+  actions: &Buf<GatewayAction>
+): Result<Bool, String> {
+  for (i in 0u64 until actions.len) {
+    val act = actions[i].share()
+    when (act) {
+      is GatewayAction.SendJson -> {
+        val sr = gwSendRawJson(client, net, rng, act.payload)
+        when (sr) {
+          is Ok -> {}
+          is Err -> {
+            gwCloseConn(client, net)
+            var m = gwMachineClone(client.machine)
+            val errActions = m.onTransportError(sr.error)
+            gwSetClientMachine(client, m)
+            var reconUrl = client.nextConnectUrl.share()
+            var reconBackoff = GATEWAY_BACKOFF_BASE_MS
+            for (j in 0u64 until errActions.len) {
+              val ea = errActions[j].share()
+              when (ea) {
+                is GatewayAction.Reconnect -> {
+                  reconUrl = ea.url.share()
+                  reconBackoff = ea.backoffMs
+                }
+                else -> {}
+              }
+            }
+            val rr = gwReconnectLoop(client, net, rng, clock, reconUrl, reconBackoff)
+            when (rr) {
+              is Ok -> return Ok(true)
+              is Err -> return Err(rr.error.share())
+            }
+          }
+        }
+      }
+      is GatewayAction.EmitEvent -> {
+        gwPushPendingEvent(client, act.event.share())
+      }
+      is GatewayAction.Reconnect -> {
+        val rr = gwReconnectLoop(client, net, rng, clock, act.url, act.backoffMs)
+        when (rr) {
+          is Ok -> return Ok(true)
+          is Err -> return Err(rr.error.share())
+        }
+      }
+      is GatewayAction.FatalError -> {
+        gwCloseConn(client, net)
+        val errMsg = "Discord gateway fatal close (${act.code}): ${act.reason}"
+        gwSetClientFatal(client, errMsg)
+        return Err(errMsg)
+      }
+    }
+  }
+  Ok(true)
+}
+
+// Advance the live Gateway client by one step (sync):
+// - Drains queued `pendingEvents`.
+// - Runs heartbeat scheduling / zombie checks (`onTick`).
+// - Reads the next WebSocket message with non-poisoning timeout `waitMs`.
+// - Executes protocol actions (`SendJson`, automatic `Reconnect`/`Resume`, `FatalError`).
+// Returns `Ok(event)` when a Discord event arrived, `Ok(null)` on a quiet/control tick,
+// or `Err(...)` on fatal close code or exhausted reconnect attempts.
+fun GatewayClient.step(
+  &mut this,
+  net: &mut Net,
+  rng: &mut Rng,
+  clock: &mut Clock,
+  waitMs: U64
+): Result<GatewayEvent?, String> {
+  val queued = gwPopPendingEvent(this)
+  if (queued != null) {
+    return Ok(queued)
+  }
+
+  if (this.closed || this.machine.state == GatewayState.ClosedFatal) {
+    return Err(gwClosedErrorString(this))
+  }
+
+  if (this.conn.share() == null) {
+    val cr = this.connect(net, rng, clock)
+    when (cr) {
+      is Ok -> {}
+      is Err -> {
+        var m = gwMachineClone(this.machine)
+        val errActions = m.onTransportError(cr.error)
+        gwSetClientMachine(this, m)
+        val ex = gwExecuteActions(this, net, rng, clock, errActions)
+        when (ex) {
+          is Ok -> {}
+          is Err -> return Err(ex.error.share())
+        }
+      }
+    }
+  }
+
+  // Pre-recv heartbeat tick
+  val preNowMs = gwClockNowMs(clock)
+  var mPre = gwMachineClone(this.machine)
+  val preTickActions = mPre.onTick(preNowMs)
+  gwSetClientMachine(this, mPre)
+  if (preTickActions.len > 0u64) {
+    val exPre = gwExecuteActions(this, net, rng, clock, preTickActions)
+    when (exPre) {
+      is Ok -> {}
+      is Err -> return Err(exPre.error.share())
+    }
+  }
+
+  val sliceMs = gwEffectiveSliceMs(this, clock, waitMs)
+  val cOpt = this.conn.share()
+  if (cOpt == null) {
+    return Ok(gwPopPendingEvent(this))
+  }
+  var c: WsConn = cOpt
+  val cfg = this.cfg.clone()
+  val mSaved = gwMachineClone(this.machine)
+  val qSaved = this.pendingEvents.share()
+  val posSaved = this.pendingPos
+  val urlSaved = this.nextConnectUrl.share()
+  val closedSaved = this.closed
+  val fatalSaved = this.fatalError.share()
+  this = GatewayClient(cfg.clone(), gwMachineClone(mSaved), null, Buf<GatewayEvent>(), 0u64, "", closedSaved, "")
+  val rxRes = c.recvMessageTimeout(net, rng, sliceMs)
+  this = GatewayClient(cfg, mSaved, c, qSaved, posSaved, urlSaved, closedSaved, fatalSaved)
+
+  when (rxRes) {
+    is Err -> {
+      gwCloseConn(this, net)
+      var mErr = gwMachineClone(this.machine)
+      val errActions = mErr.onTransportError(rxRes.error)
+      gwSetClientMachine(this, mErr)
+      val exErr = gwExecuteActions(this, net, rng, clock, errActions)
+      when (exErr) {
+        is Ok -> return Ok(gwPopPendingEvent(this))
+        is Err -> return Err(exErr.error.share())
+      }
+    }
+    is Ok -> {
+      val msgOpt = rxRes.value.share()
+      if (msgOpt == null) {
+        val postNowMs = gwClockNowMs(clock)
+        var mPost = gwMachineClone(this.machine)
+        val postTickActions = mPost.onTick(postNowMs)
+        gwSetClientMachine(this, mPost)
+        if (postTickActions.len > 0u64) {
+          val exPost = gwExecuteActions(this, net, rng, clock, postTickActions)
+          when (exPost) {
+            is Ok -> {}
+            is Err -> return Err(exPost.error.share())
+          }
+        }
+        return Ok(gwPopPendingEvent(this))
+      }
+
+      val msg: WsMessage = msgOpt
+      when (msg) {
+        is WsMessage.Text -> {
+          val rxNowMs = gwClockNowMs(clock)
+          val jitter = gwRandomJitterPermille(rng)
+          var mTxt = gwMachineClone(this.machine)
+          val msgActions = mTxt.onTextMessage(msg.text, rxNowMs, jitter)
+          gwSetClientMachine(this, mTxt)
+          val exMsg = gwExecuteActions(this, net, rng, clock, msgActions)
+          when (exMsg) {
+            is Ok -> return Ok(gwPopPendingEvent(this))
+            is Err -> return Err(exMsg.error.share())
+          }
+        }
+        is WsMessage.Close -> {
+          gwCloseConn(this, net)
+          var mCls = gwMachineClone(this.machine)
+          val clsActions = mCls.onClose(msg.code, msg.reason)
+          gwSetClientMachine(this, mCls)
+          val exCls = gwExecuteActions(this, net, rng, clock, clsActions)
+          when (exCls) {
+            is Ok -> return Ok(gwPopPendingEvent(this))
+            is Err -> return Err(exCls.error.share())
+          }
+        }
+        else -> return Ok(gwPopPendingEvent(this))
+      }
+    }
+  }
+}
+
+// Update the bot's Discord presence synchronously (sends OP 3 Presence Update).
+fun GatewayClient.updatePresence(
+  &mut this,
+  net: &mut Net,
+  rng: &mut Rng,
+  presence: &PresenceConfig
+): Result<Bool, String> {
+  var m = gwMachineClone(this.machine)
+  val payload = m.updatePresenceJson(presence)
+  gwSetClientMachine(this, m)
+  gwSendRawJson(this, net, rng, payload)
+}
+
+// Gracefully disconnect from the Discord Gateway synchronously (Close 1000 + socket close).
+fun GatewayClient.disconnect(&mut this, net: &mut Net, rng: &mut Rng) {
+  val cOpt = this.conn.share()
+  if (cOpt != null) {
+    var c: WsConn = cOpt
+    this = GatewayClient(
+      this.cfg.clone(),
+      gwMachineClone(this.machine),
+      null,
+      this.pendingEvents.share(),
+      this.pendingPos,
+      this.nextConnectUrl.share(),
+      this.closed,
+      this.fatalError.share()
+    )
+    if (c.isOpen()) {
+      c.sendClose(net, rng, CLOSE_NORMAL, "client disconnect")
+    }
+    c.close(net)
+  }
+  val m = GatewayMachine(
+    GatewayState.Disconnected,
+    BotToken(this.machine.token.raw.share()),
+    this.machine.intents,
+    this.machine.osName.share(),
+    this.machine.libName.share(),
+    this.machine.presence.share(),
+    this.machine.baseGatewayUrl.share(),
+    this.machine.resumeGatewayUrl.share(),
+    this.machine.sessionId.share(),
+    this.machine.lastSeq,
+    false,
+    0u64,
+    this.machine.lastHeartbeatSentMs,
+    0u64,
+    false,
+    this.machine.lastLatencyMs,
+    this.machine.reconnectAttempt,
+    this.machine.heartbeatsSent,
+    this.machine.heartbeatsAcked
+  )
+  this = GatewayClient(
+    this.cfg.clone(),
+    m,
+    null,
+    this.pendingEvents.share(),
+    this.pendingPos,
+    this.nextConnectUrl.share(),
+    true,
+    this.fatalError.share()
+  )
+}
+
+// Last measured Gateway heartbeat round-trip latency in milliseconds.
+fun GatewayClient.latencyMs(&this): U64 = this.machine.lastLatencyMs
+
+// True when the Gateway session has completed Identify/Resume and is in `Ready` state.
+fun GatewayClient.isReady(&this): Bool = this.machine.state == GatewayState.Ready
+
+// Current `GatewayState` of the underlying protocol machine.
+fun GatewayClient.state(&this): GatewayState = this.machine.state
+
+// ---- Live GatewayClient Suspend Async API -------------------------------------------------
+
+// Open the WebSocket connection asynchronously (`suspend`) and enter `WaitingHello`.
+suspend fun GatewayClient.connectAsync(
+  &mut this,
+  net: &mut Net,
+  rng: &mut Rng,
+  clock: &mut Clock
+): Result<Bool, String> {
+  if (this.closed || this.machine.state == GatewayState.ClosedFatal) {
+    return Err(gwClosedErrorString(this))
+  }
+  gwCloseConn(this, net)
+
+  val targetUrl = normalizeGatewayUrl(this.nextConnectUrl)
+  this = GatewayClient(
+    this.cfg.clone(),
+    gwMachineSetState(this.machine, GatewayState.Connecting),
+    null,
+    this.pendingEvents.share(),
+    this.pendingPos,
+    targetUrl.share(),
+    this.closed,
+    this.fatalError.share()
+  )
+
+  val wallSecs = gwClockWallSecs(clock)
+  val connRes = wsClient(targetUrl)
+    .caAnchors(this.cfg.caAnchors)
+    .nowSecs(wallSecs)
+    .maxPayload(this.cfg.maxPayloadBytes)
+    .timeoutMs(this.cfg.connectTimeoutMs)
+    .connectAsync(net, rng)
+
+  val conn = when (connRes) {
+    is Ok -> connRes.value.share()
+    is Err -> {
+      val mDisc = gwMachineSetState(this.machine, GatewayState.Disconnected)
+      gwSetClientMachine(this, mDisc)
+      return Err("gateway async connect failed (${targetUrl}): ${connRes.error}")
+    }
+  }
+
+  var m = gwMachineClone(this.machine)
+  val _ = m.onConnected()
+  this = GatewayClient(
+    this.cfg.clone(),
+    m,
+    conn,
+    this.pendingEvents.share(),
+    this.pendingPos,
+    targetUrl,
+    false,
+    this.fatalError.share()
+  )
+  Ok(true)
+}
+
+private suspend fun gwReconnectLoopAsync(
+  client: &mut GatewayClient,
+  net: &mut Net,
+  rng: &mut Rng,
+  clock: &mut Clock,
+  initialUrl: &String,
+  initialBackoffMs: U64
+): Result<Bool, String> {
+  gwCloseConn(client, net)
+  var targetUrl = normalizeGatewayUrl(initialUrl)
+  var backoffMs = initialBackoffMs
+  val maxAttempts = client.cfg.maxReconnectAttempts
+  val budget = gwSatAddU64(maxAttempts, 2u64)
+
+  for (step in 0u64 until budget) {
+    if (client.machine.reconnectAttempt > maxAttempts) {
+      val errMsg = "exceeded maximum gateway reconnect attempts ($maxAttempts)"
+      gwSetClientFatal(client, errMsg)
+      return Err(errMsg)
+    }
+
+    gwSetClientUrl(client, targetUrl)
+    if (backoffMs > 0u64) {
+      clock.sleepMs(backoffMs)
+    }
+
+    val connRes = client.connectAsync(net, rng, clock)
+    when (connRes) {
+      is Ok -> return Ok(true)
+      is Err -> {
+        var m = gwMachineClone(client.machine)
+        val retryActions = m.onTransportError(connRes.error)
+        gwSetClientMachine(client, m)
+        var nextUrl = targetUrl.share()
+        var nextWait = gatewayBackoffMs(client.machine.reconnectAttempt)
+        for (i in 0u64 until retryActions.len) {
+          val act = retryActions[i].share()
+          when (act) {
+            is GatewayAction.Reconnect -> {
+              nextUrl = normalizeGatewayUrl(act.url)
+              nextWait = act.backoffMs
+            }
+            else -> {}
+          }
+        }
+        targetUrl = nextUrl
+        backoffMs = nextWait
+      }
+    }
+  }
+
+  val errMsg = "exceeded maximum gateway reconnect attempts ($maxAttempts)"
+  gwSetClientFatal(client, errMsg)
+  Err(errMsg)
+}
+
+private suspend fun gwExecuteActionsAsync(
+  client: &mut GatewayClient,
+  net: &mut Net,
+  rng: &mut Rng,
+  clock: &mut Clock,
+  actions: &Buf<GatewayAction>
+): Result<Bool, String> {
+  for (i in 0u64 until actions.len) {
+    val act = actions[i].share()
+    when (act) {
+      is GatewayAction.SendJson -> {
+        val sr = gwSendRawJsonAsync(client, net, rng, act.payload)
+        when (sr) {
+          is Ok -> {}
+          is Err -> {
+            gwCloseConn(client, net)
+            var m = gwMachineClone(client.machine)
+            val errActions = m.onTransportError(sr.error)
+            gwSetClientMachine(client, m)
+            var reconUrl = client.nextConnectUrl.share()
+            var reconBackoff = GATEWAY_BACKOFF_BASE_MS
+            for (j in 0u64 until errActions.len) {
+              val ea = errActions[j].share()
+              when (ea) {
+                is GatewayAction.Reconnect -> {
+                  reconUrl = ea.url.share()
+                  reconBackoff = ea.backoffMs
+                }
+                else -> {}
+              }
+            }
+            val rr = gwReconnectLoopAsync(client, net, rng, clock, reconUrl, reconBackoff)
+            when (rr) {
+              is Ok -> return Ok(true)
+              is Err -> return Err(rr.error.share())
+            }
+          }
+        }
+      }
+      is GatewayAction.EmitEvent -> {
+        gwPushPendingEvent(client, act.event.share())
+      }
+      is GatewayAction.Reconnect -> {
+        val rr = gwReconnectLoopAsync(client, net, rng, clock, act.url, act.backoffMs)
+        when (rr) {
+          is Ok -> return Ok(true)
+          is Err -> return Err(rr.error.share())
+        }
+      }
+      is GatewayAction.FatalError -> {
+        gwCloseConn(client, net)
+        val errMsg = "Discord gateway fatal close (${act.code}): ${act.reason}"
+        gwSetClientFatal(client, errMsg)
+        return Err(errMsg)
+      }
+    }
+  }
+  Ok(true)
+}
+
+// Advance the live Gateway client by one step asynchronously (`suspend`), using
+// `recvMessageAsyncTimeout` and `clock.sleepMs` on reconnect backoff.
+suspend fun GatewayClient.stepAsync(
+  &mut this,
+  net: &mut Net,
+  rng: &mut Rng,
+  clock: &mut Clock,
+  waitMs: U64
+): Result<GatewayEvent?, String> {
+  val queued = gwPopPendingEvent(this)
+  if (queued != null) {
+    return Ok(queued)
+  }
+
+  if (this.closed || this.machine.state == GatewayState.ClosedFatal) {
+    return Err(gwClosedErrorString(this))
+  }
+
+  if (this.conn.share() == null) {
+    val cr = this.connectAsync(net, rng, clock)
+    when (cr) {
+      is Ok -> {}
+      is Err -> {
+        var m = gwMachineClone(this.machine)
+        val errActions = m.onTransportError(cr.error)
+        gwSetClientMachine(this, m)
+        val ex = gwExecuteActionsAsync(this, net, rng, clock, errActions)
+        when (ex) {
+          is Ok -> {}
+          is Err -> return Err(ex.error.share())
+        }
+      }
+    }
+  }
+
+  // Pre-recv heartbeat tick
+  val preNowMs = gwClockNowMs(clock)
+  var mPre = gwMachineClone(this.machine)
+  val preTickActions = mPre.onTick(preNowMs)
+  gwSetClientMachine(this, mPre)
+  if (preTickActions.len > 0u64) {
+    val exPre = gwExecuteActionsAsync(this, net, rng, clock, preTickActions)
+    when (exPre) {
+      is Ok -> {}
+      is Err -> return Err(exPre.error.share())
+    }
+  }
+
+  val sliceMs = gwEffectiveSliceMs(this, clock, waitMs)
+  val cOpt = this.conn.share()
+  if (cOpt == null) {
+    return Ok(gwPopPendingEvent(this))
+  }
+  var c: WsConn = cOpt
+  val cfg = this.cfg.clone()
+  val mSaved = gwMachineClone(this.machine)
+  val qSaved = this.pendingEvents.share()
+  val posSaved = this.pendingPos
+  val urlSaved = this.nextConnectUrl.share()
+  val closedSaved = this.closed
+  val fatalSaved = this.fatalError.share()
+  this = GatewayClient(cfg.clone(), gwMachineClone(mSaved), null, Buf<GatewayEvent>(), 0u64, "", closedSaved, "")
+  val rxRes = c.recvMessageAsyncTimeout(net, clock, rng, sliceMs)
+  this = GatewayClient(cfg, mSaved, c, qSaved, posSaved, urlSaved, closedSaved, fatalSaved)
+
+  when (rxRes) {
+    is Err -> {
+      gwCloseConn(this, net)
+      var mErr = gwMachineClone(this.machine)
+      val errActions = mErr.onTransportError(rxRes.error)
+      gwSetClientMachine(this, mErr)
+      val exErr = gwExecuteActionsAsync(this, net, rng, clock, errActions)
+      when (exErr) {
+        is Ok -> return Ok(gwPopPendingEvent(this))
+        is Err -> return Err(exErr.error.share())
+      }
+    }
+    is Ok -> {
+      val msgOpt = rxRes.value.share()
+      if (msgOpt == null) {
+        val postNowMs = gwClockNowMs(clock)
+        var mPost = gwMachineClone(this.machine)
+        val postTickActions = mPost.onTick(postNowMs)
+        gwSetClientMachine(this, mPost)
+        if (postTickActions.len > 0u64) {
+          val exPost = gwExecuteActionsAsync(this, net, rng, clock, postTickActions)
+          when (exPost) {
+            is Ok -> {}
+            is Err -> return Err(exPost.error.share())
+          }
+        }
+        return Ok(gwPopPendingEvent(this))
+      }
+
+      val msg: WsMessage = msgOpt
+      when (msg) {
+        is WsMessage.Text -> {
+          val rxNowMs = gwClockNowMs(clock)
+          val jitter = gwRandomJitterPermille(rng)
+          var mTxt = gwMachineClone(this.machine)
+          val msgActions = mTxt.onTextMessage(msg.text, rxNowMs, jitter)
+          gwSetClientMachine(this, mTxt)
+          val exMsg = gwExecuteActionsAsync(this, net, rng, clock, msgActions)
+          when (exMsg) {
+            is Ok -> return Ok(gwPopPendingEvent(this))
+            is Err -> return Err(exMsg.error.share())
+          }
+        }
+        is WsMessage.Close -> {
+          gwCloseConn(this, net)
+          var mCls = gwMachineClone(this.machine)
+          val clsActions = mCls.onClose(msg.code, msg.reason)
+          gwSetClientMachine(this, mCls)
+          val exCls = gwExecuteActionsAsync(this, net, rng, clock, clsActions)
+          when (exCls) {
+            is Ok -> return Ok(gwPopPendingEvent(this))
+            is Err -> return Err(exCls.error.share())
+          }
+        }
+        else -> return Ok(gwPopPendingEvent(this))
+      }
+    }
+  }
+}
+
+// Update the bot's Discord presence asynchronously (`suspend`, sends OP 3 Presence Update).
+suspend fun GatewayClient.updatePresenceAsync(
+  &mut this,
+  net: &mut Net,
+  rng: &mut Rng,
+  presence: &PresenceConfig
+): Result<Bool, String> {
+  var m = gwMachineClone(this.machine)
+  val payload = m.updatePresenceJson(presence)
+  gwSetClientMachine(this, m)
+  gwSendRawJsonAsync(this, net, rng, payload)
+}
+
+// Gracefully disconnect from the Discord Gateway asynchronously (`suspend`, Close 1000 + close).
+suspend fun GatewayClient.disconnectAsync(&mut this, net: &mut Net, rng: &mut Rng) {
+  val cOpt = this.conn.share()
+  if (cOpt != null) {
+    var c: WsConn = cOpt
+    this = GatewayClient(
+      this.cfg.clone(),
+      gwMachineClone(this.machine),
+      null,
+      this.pendingEvents.share(),
+      this.pendingPos,
+      this.nextConnectUrl.share(),
+      this.closed,
+      this.fatalError.share()
+    )
+    if (c.isOpen()) {
+      c.sendCloseAsync(net, rng, CLOSE_NORMAL, "client disconnect")
+    }
+    c.close(net)
+  }
+  val m = GatewayMachine(
+    GatewayState.Disconnected,
+    BotToken(this.machine.token.raw.share()),
+    this.machine.intents,
+    this.machine.osName.share(),
+    this.machine.libName.share(),
+    this.machine.presence.share(),
+    this.machine.baseGatewayUrl.share(),
+    this.machine.resumeGatewayUrl.share(),
+    this.machine.sessionId.share(),
+    this.machine.lastSeq,
+    false,
+    0u64,
+    this.machine.lastHeartbeatSentMs,
+    0u64,
+    false,
+    this.machine.lastLatencyMs,
+    this.machine.reconnectAttempt,
+    this.machine.heartbeatsSent,
+    this.machine.heartbeatsAcked
+  )
+  this = GatewayClient(
+    this.cfg.clone(),
+    m,
+    null,
+    this.pendingEvents.share(),
+    this.pendingPos,
+    this.nextConnectUrl.share(),
+    true,
+    this.fatalError.share()
+  )
+}
