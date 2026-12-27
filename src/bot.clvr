@@ -1,7 +1,8 @@
 package clever_discord
 
-// High-level ergonomic Discord Bot API (`discordBot`, `BotBuilder`, `DiscordBot`) and
-// pure prefixed command parser (`parsePrefixedCommand`).
+// High-level ergonomic Discord Bot API (`discordBot`, `BotBuilder`, `DiscordBot`),
+// pure prefixed command parser (`parsePrefixedCommand`), Serenity-style `trait BotHandler`,
+// and fluent `.on*` callback handlers (`BotView`, `BotAction`, `BotActions`, `BotHandlers`).
 // Zero `unsafe`, zero `extern`.
 
 // ---- Pure Command Parsing Helper ----------------------------------------------------------
@@ -17,6 +18,15 @@ private fun botIsAsciiWs(c: U8): Bool =
 
 private fun botAsciiLower(c: U8): U8 =
   if (c >= 65u8 && c <= 90u8) { c + 32u8 } else { c }
+
+private fun botLowerAsciiString(s: &String): String {
+  val b = s.utf8
+  var out = Bytes.withCapacity(b.len)
+  for (i in 0u64 until b.len) {
+    out.push(botAsciiLower(b[i]))
+  }
+  String.fromUtf8(out) ?: s.share()
+}
 
 // Parse a prefixed command such as `!ping` or `!echo hello world`.
 // Strips `prefix`, extracts a lowercase command name up to the first ASCII whitespace,
@@ -69,6 +79,529 @@ fun parsePrefixedCommand(content: &String, prefix: &String): ParsedCommand? {
   ParsedCommand(name, args)
 }
 
+// ---- Pure Snapshot & Declarative Action API for Fluent `.on*` Handlers --------------------
+
+// Read-only snapshot of live bot state passed to pure `.on*` handlers (zero capabilities
+// required in callback signatures, so handlers are directly unit-testable in `clever test`).
+data BotView(
+  val prefix: String,
+  val latencyMs: U64,
+  val isReady: Bool,
+  val selfUser: User?
+)
+
+fun BotView.selfDisplayName(&this): String {
+  val me = this.selfUser.share()
+  if (me != null) { return me.displayName() }
+  "clever-discord"
+}
+
+// Declarative bot actions returned by `.on*` callbacks and executed by `DiscordBot`.
+@derive(Eq)
+enum BotAction {
+  Log(val line: String),
+  Reply(val channelId: Snowflake, val replyToId: Snowflake, val text: String),
+  ReplyEmbed(val channelId: Snowflake, val replyToId: Snowflake, val embed: Embed),
+  SendText(val channelId: Snowflake, val text: String),
+  SendEmbed(val channelId: Snowflake, val embed: Embed),
+  React(val channelId: Snowflake, val messageId: Snowflake, val emoji: String),
+  EditMessage(val channelId: Snowflake, val messageId: Snowflake, val content: String, val embeds: Buf<Embed>),
+  DeleteMessage(val channelId: Snowflake, val messageId: Snowflake),
+  RespondInteraction(val interactionId: Snowflake, val interactionToken: String, val response: InteractionResponse),
+  UpdatePresence(val presence: PresenceConfig),
+  Stop
+}
+
+// Fluent builder collecting zero or more `BotAction`s to execute in order.
+@derive(Eq)
+data BotActions(
+  val items: Buf<BotAction>
+)
+
+private fun cloneBotActionBuf(src: &Buf<BotAction>): Buf<BotAction> {
+  var out = Buf<BotAction>.withCapacity(src.len)
+  for (i in 0u64 until src.len) {
+    out.push(src[i].share())
+  }
+  out
+}
+
+// Start an empty `BotActions` batch (no-op handler result).
+fun botActions(): BotActions = BotActions(Buf<BotAction>())
+
+// Append any `BotAction` directly.
+fun BotActions.push(this, action: BotAction): BotActions {
+  var next = cloneBotActionBuf(this.items)
+  next.push(action)
+  BotActions(next)
+}
+
+// Log a line to stdout (`out.println`).
+fun BotActions.log(this, line: &String): BotActions =
+  this.push(BotAction.Log(line.share()))
+
+// Reply to `msg` in its channel with plain text.
+fun BotActions.reply(this, msg: &Message, text: &String): BotActions =
+  this.push(BotAction.Reply(msg.channelId, msg.id, text.share()))
+
+// Reply to `msg` in its channel with a rich `Embed`.
+fun BotActions.replyEmbed(this, msg: &Message, e: Embed): BotActions =
+  this.push(BotAction.ReplyEmbed(msg.channelId, msg.id, e))
+
+// Send a plain text message to `channelId`.
+fun BotActions.sendText(this, channelId: Snowflake, text: &String): BotActions =
+  this.push(BotAction.SendText(channelId, text.share()))
+
+// Send a rich `Embed` message to `channelId`.
+fun BotActions.sendEmbed(this, channelId: Snowflake, e: Embed): BotActions =
+  this.push(BotAction.SendEmbed(channelId, e))
+
+// Add an emoji reaction (`"🏓"` or `"name:id"`) to `msg`.
+fun BotActions.react(this, msg: &Message, emoji: &String): BotActions =
+  this.push(BotAction.React(msg.channelId, msg.id, emoji.share()))
+
+// Edit an existing message's content.
+fun BotActions.editMessage(
+  this,
+  channelId: Snowflake,
+  messageId: Snowflake,
+  content: &String
+): BotActions =
+  this.push(BotAction.EditMessage(channelId, messageId, content.share(), Buf<Embed>()))
+
+// Delete a message in `channelId`.
+fun BotActions.deleteMessage(this, channelId: Snowflake, messageId: Snowflake): BotActions =
+  this.push(BotAction.DeleteMessage(channelId, messageId))
+
+// Respond to a slash command or component `Interaction`.
+fun BotActions.respond(this, inter: &Interaction, resp: InteractionResponse): BotActions =
+  this.push(BotAction.RespondInteraction(inter.id, inter.token.share(), resp))
+
+// Update the bot's live Gateway presence.
+fun BotActions.presence(this, p: PresenceConfig): BotActions =
+  this.push(BotAction.UpdatePresence(p))
+
+// Request the bot event loop to stop cleanly.
+fun BotActions.stop(this): BotActions =
+  this.push(BotAction.Stop)
+
+fun BotActions.len(&this): U64 = this.items.len
+
+// ---- Fluent Stored-Function Handler Table (`BotHandlers`) ---------------------------------
+
+private fun botNoopReady(bot: &BotView, ready: &ReadyData): BotActions = botActions()
+private fun botNoopResumed(bot: &BotView): BotActions = botActions()
+private fun botNoopMessage(bot: &BotView, msg: &Message): BotActions = botActions()
+private fun botNoopMessageDelete(
+  bot: &BotView,
+  id: Snowflake,
+  channelId: Snowflake,
+  guildId: Snowflake
+): BotActions = botActions()
+private fun botNoopCommand(bot: &BotView, msg: &Message, args: &String): BotActions = botActions()
+private fun botNoopInteraction(bot: &BotView, inter: &Interaction): BotActions = botActions()
+private fun botNoopGuild(bot: &BotView, guild: &Guild): BotActions = botActions()
+private fun botNoopError(bot: &BotView, reason: &String): BotActions = botActions()
+
+data CommandRoute(
+  val name: String,
+  val handler: (&BotView, &Message, &String) -> BotActions
+)
+
+data SlashRoute(
+  val name: String,
+  val handler: (&BotView, &Interaction) -> BotActions
+)
+
+data BotHandlers(
+  val readyCb: (&BotView, &ReadyData) -> BotActions,
+  val resumedCb: (&BotView) -> BotActions,
+  val messageCb: (&BotView, &Message) -> BotActions,
+  val messageUpdateCb: (&BotView, &Message) -> BotActions,
+  val messageDeleteCb: (&BotView, Snowflake, Snowflake, Snowflake) -> BotActions,
+  val interactionCb: (&BotView, &Interaction) -> BotActions,
+  val guildCreateCb: (&BotView, &Guild) -> BotActions,
+  val errorCb: (&BotView, &String) -> BotActions,
+  val commands: Buf<CommandRoute>,
+  val slashCommands: Buf<SlashRoute>
+)
+
+private fun cloneCommandRoutes(src: &Buf<CommandRoute>): Buf<CommandRoute> {
+  var out = Buf<CommandRoute>.withCapacity(src.len)
+  for (i in 0u64 until src.len) {
+    val r = src[i].share()
+    out.push(CommandRoute(r.name.share(), r.handler))
+  }
+  out
+}
+
+private fun cloneSlashRoutes(src: &Buf<SlashRoute>): Buf<SlashRoute> {
+  var out = Buf<SlashRoute>.withCapacity(src.len)
+  for (i in 0u64 until src.len) {
+    val r = src[i].share()
+    out.push(SlashRoute(r.name.share(), r.handler))
+  }
+  out
+}
+
+fun emptyBotHandlers(): BotHandlers =
+  BotHandlers(
+    botNoopReady,
+    botNoopResumed,
+    botNoopMessage,
+    botNoopMessage,
+    botNoopMessageDelete,
+    botNoopInteraction,
+    botNoopGuild,
+    botNoopError,
+    Buf<CommandRoute>(),
+    Buf<SlashRoute>()
+  )
+
+fun botHandlersClone(h: &BotHandlers): BotHandlers =
+  BotHandlers(
+    h.readyCb,
+    h.resumedCb,
+    h.messageCb,
+    h.messageUpdateCb,
+    h.messageDeleteCb,
+    h.interactionCb,
+    h.guildCreateCb,
+    h.errorCb,
+    cloneCommandRoutes(h.commands),
+    cloneSlashRoutes(h.slashCommands)
+  )
+
+// Pure sans-I/O dispatch over `BotHandlers` (ideal for `clever test` unit & property laws!).
+fun dispatchHandlersPure(
+  handlers: &BotHandlers,
+  view: &BotView,
+  ev: &GatewayEvent
+): BotActions {
+  var acc = Buf<BotAction>()
+  when (ev) {
+    is GatewayEvent.Ready -> {
+      val cb = handlers.readyCb
+      val res = cb(view, ev.ready)
+      for (i in 0u64 until res.items.len) { acc.push(res.items[i].share()) }
+    }
+    is GatewayEvent.Resumed -> {
+      val cb = handlers.resumedCb
+      val res = cb(view)
+      for (i in 0u64 until res.items.len) { acc.push(res.items[i].share()) }
+    }
+    is GatewayEvent.MessageCreate -> {
+      val msg = ev.message.share()
+      val cb = handlers.messageCb
+      val res = cb(view, msg)
+      for (i in 0u64 until res.items.len) { acc.push(res.items[i].share()) }
+      val me = view.selfUser.share()
+      val isBot = msg.author.bot || (me != null && !me.id.isZero() && msg.author.id == me.id)
+      if (!isBot) {
+        val cmdOpt = parsePrefixedCommand(msg.content, view.prefix)
+        if (cmdOpt != null) {
+          val cmd: ParsedCommand = cmdOpt
+          for (i in 0u64 until handlers.commands.len) {
+            if (handlers.commands[i].name == cmd.name) {
+              val cmdCb = handlers.commands[i].handler
+              val cmdRes = cmdCb(view, msg, cmd.args)
+              for (j in 0u64 until cmdRes.items.len) { acc.push(cmdRes.items[j].share()) }
+            }
+          }
+        }
+      }
+    }
+    is GatewayEvent.MessageUpdate -> {
+      val cb = handlers.messageUpdateCb
+      val res = cb(view, ev.message)
+      for (i in 0u64 until res.items.len) { acc.push(res.items[i].share()) }
+    }
+    is GatewayEvent.MessageDelete -> {
+      val cb = handlers.messageDeleteCb
+      val res = cb(view, ev.id, ev.channelId, ev.guildId)
+      for (i in 0u64 until res.items.len) { acc.push(res.items[i].share()) }
+    }
+    is GatewayEvent.InteractionCreate -> {
+      val inter = ev.interaction.share()
+      val cb = handlers.interactionCb
+      val res = cb(view, inter)
+      for (i in 0u64 until res.items.len) { acc.push(res.items[i].share()) }
+      if (inter.kind == INTERACTION_APPLICATION_COMMAND) {
+        val lowerCmd = botLowerAsciiString(inter.commandName)
+        for (i in 0u64 until handlers.slashCommands.len) {
+          if (handlers.slashCommands[i].name == lowerCmd) {
+            val slashCb = handlers.slashCommands[i].handler
+            val slashRes = slashCb(view, inter)
+            for (j in 0u64 until slashRes.items.len) { acc.push(slashRes.items[j].share()) }
+          }
+        }
+      }
+    }
+    is GatewayEvent.GuildCreate -> {
+      val cb = handlers.guildCreateCb
+      val res = cb(view, ev.guild)
+      for (i in 0u64 until res.items.len) { acc.push(res.items[i].share()) }
+    }
+    else -> {}
+  }
+  BotActions(acc)
+}
+
+// ---- Serenity-Style Stateful Handler Trait (`BotHandler`) ---------------------------------
+
+// Implement `BotHandler` on your own state `data` type for stateful bots with full mutable
+// access to `&mut this`, `&mut DiscordBot`, and explicit capabilities (`net`, `rng`, `clock`, `out`).
+// Every method has a default empty body, so you only implement the events you care about.
+trait BotHandler {
+  fun onReady(
+    &mut this,
+    bot: &mut DiscordBot,
+    net: &mut Net,
+    rng: &mut Rng,
+    clock: &mut Clock,
+    out: &mut Out,
+    ready: &ReadyData
+  ) {}
+
+  fun onResumed(
+    &mut this,
+    bot: &mut DiscordBot,
+    net: &mut Net,
+    rng: &mut Rng,
+    clock: &mut Clock,
+    out: &mut Out
+  ) {}
+
+  fun onMessage(
+    &mut this,
+    bot: &mut DiscordBot,
+    net: &mut Net,
+    rng: &mut Rng,
+    clock: &mut Clock,
+    out: &mut Out,
+    msg: &Message
+  ) {}
+
+  fun onMessageUpdate(
+    &mut this,
+    bot: &mut DiscordBot,
+    net: &mut Net,
+    rng: &mut Rng,
+    clock: &mut Clock,
+    out: &mut Out,
+    msg: &Message
+  ) {}
+
+  fun onMessageDelete(
+    &mut this,
+    bot: &mut DiscordBot,
+    net: &mut Net,
+    rng: &mut Rng,
+    clock: &mut Clock,
+    out: &mut Out,
+    id: Snowflake,
+    channelId: Snowflake,
+    guildId: Snowflake
+  ) {}
+
+  fun onCommand(
+    &mut this,
+    bot: &mut DiscordBot,
+    net: &mut Net,
+    rng: &mut Rng,
+    clock: &mut Clock,
+    out: &mut Out,
+    msg: &Message,
+    cmd: &ParsedCommand
+  ) {}
+
+  fun onInteraction(
+    &mut this,
+    bot: &mut DiscordBot,
+    net: &mut Net,
+    rng: &mut Rng,
+    clock: &mut Clock,
+    out: &mut Out,
+    inter: &Interaction
+  ) {}
+
+  fun onGuildCreate(
+    &mut this,
+    bot: &mut DiscordBot,
+    net: &mut Net,
+    rng: &mut Rng,
+    clock: &mut Clock,
+    out: &mut Out,
+    guild: &Guild
+  ) {}
+
+  fun onError(
+    &mut this,
+    bot: &mut DiscordBot,
+    out: &mut Out,
+    reason: &String
+  ) {}
+}
+
+// `BotHandlers` itself implements `BotHandler`, unifying both fluent `.on*` callbacks and
+// custom stateful `BotHandler` structs on one single event loop!
+impl BotHandler for BotHandlers {
+  fun onReady(
+    &mut this,
+    bot: &mut DiscordBot,
+    net: &mut Net,
+    rng: &mut Rng,
+    clock: &mut Clock,
+    out: &mut Out,
+    ready: &ReadyData
+  ) {
+    val view = bot.view()
+    val cb = this.readyCb
+    val acts = cb(view, ready)
+    bot.executeActions(net, rng, clock, out, acts)
+  }
+
+  fun onResumed(
+    &mut this,
+    bot: &mut DiscordBot,
+    net: &mut Net,
+    rng: &mut Rng,
+    clock: &mut Clock,
+    out: &mut Out
+  ) {
+    val view = bot.view()
+    val cb = this.resumedCb
+    val acts = cb(view)
+    bot.executeActions(net, rng, clock, out, acts)
+  }
+
+  fun onMessage(
+    &mut this,
+    bot: &mut DiscordBot,
+    net: &mut Net,
+    rng: &mut Rng,
+    clock: &mut Clock,
+    out: &mut Out,
+    msg: &Message
+  ) {
+    val view = bot.view()
+    val cb = this.messageCb
+    val acts = cb(view, msg)
+    bot.executeActions(net, rng, clock, out, acts)
+  }
+
+  fun onMessageUpdate(
+    &mut this,
+    bot: &mut DiscordBot,
+    net: &mut Net,
+    rng: &mut Rng,
+    clock: &mut Clock,
+    out: &mut Out,
+    msg: &Message
+  ) {
+    val view = bot.view()
+    val cb = this.messageUpdateCb
+    val acts = cb(view, msg)
+    bot.executeActions(net, rng, clock, out, acts)
+  }
+
+  fun onMessageDelete(
+    &mut this,
+    bot: &mut DiscordBot,
+    net: &mut Net,
+    rng: &mut Rng,
+    clock: &mut Clock,
+    out: &mut Out,
+    id: Snowflake,
+    channelId: Snowflake,
+    guildId: Snowflake
+  ) {
+    val view = bot.view()
+    val cb = this.messageDeleteCb
+    val acts = cb(view, id, channelId, guildId)
+    bot.executeActions(net, rng, clock, out, acts)
+  }
+
+  fun onCommand(
+    &mut this,
+    bot: &mut DiscordBot,
+    net: &mut Net,
+    rng: &mut Rng,
+    clock: &mut Clock,
+    out: &mut Out,
+    msg: &Message,
+    cmd: &ParsedCommand
+  ) {
+    val view = bot.view()
+    for (i in 0u64 until this.commands.len) {
+      if (this.commands[i].name == cmd.name) {
+        val cb = this.commands[i].handler
+        val acts = cb(view, msg, cmd.args)
+        bot.executeActions(net, rng, clock, out, acts)
+      }
+    }
+  }
+
+  fun onInteraction(
+    &mut this,
+    bot: &mut DiscordBot,
+    net: &mut Net,
+    rng: &mut Rng,
+    clock: &mut Clock,
+    out: &mut Out,
+    inter: &Interaction
+  ) {
+    val view = bot.view()
+    val cb = this.interactionCb
+    val acts = cb(view, inter)
+    bot.executeActions(net, rng, clock, out, acts)
+    if (inter.kind == INTERACTION_APPLICATION_COMMAND) {
+      val lowerCmd = botLowerAsciiString(inter.commandName)
+      for (i in 0u64 until this.slashCommands.len) {
+        if (this.slashCommands[i].name == lowerCmd) {
+          val slashCb = this.slashCommands[i].handler
+          val slashActs = slashCb(view, inter)
+          bot.executeActions(net, rng, clock, out, slashActs)
+        }
+      }
+    }
+  }
+
+  fun onGuildCreate(
+    &mut this,
+    bot: &mut DiscordBot,
+    net: &mut Net,
+    rng: &mut Rng,
+    clock: &mut Clock,
+    out: &mut Out,
+    guild: &Guild
+  ) {
+    val view = bot.view()
+    val cb = this.guildCreateCb
+    val acts = cb(view, guild)
+    bot.executeActions(net, rng, clock, out, acts)
+  }
+
+  fun onError(
+    &mut this,
+    bot: &mut DiscordBot,
+    out: &mut Out,
+    reason: &String
+  ) {
+    val view = bot.view()
+    val cb = this.errorCb
+    val acts = cb(view, reason)
+    for (i in 0u64 until acts.items.len) {
+      val a = acts.items[i].share()
+      when (a) {
+        is BotAction.Log -> out.println(a.line)
+        is BotAction.Stop -> bot.stop()
+        else -> {}
+      }
+    }
+  }
+}
+
 // ---- Fluent Bot Configuration & Builder ---------------------------------------------------
 
 data BotConfig(
@@ -109,7 +642,8 @@ private fun botConfigClone(c: &BotConfig): BotConfig =
   )
 
 data BotBuilder(
-  val cfg: BotConfig
+  val cfg: BotConfig,
+  val handlers: BotHandlers
 )
 
 // Start building a Discord bot with default intents, `!` prefix, Discord v10 URLs,
@@ -128,7 +662,8 @@ fun discordBot(token: &String): BotBuilder =
       GATEWAY_DEFAULT_POLL_SLICE_MS,
       true,
       GATEWAY_DEFAULT_MAX_RECONNECT_ATTEMPTS
-    )
+    ),
+    emptyBotHandlers()
   )
 
 // Set the Gateway intents bitmask (e.g. `INTENT_DEFAULT_BOT` or `INTENT_GUILDS | INTENT_GUILD_MESSAGES`).
@@ -147,11 +682,12 @@ fun BotBuilder.intents(this, mask: U64): BotBuilder {
       c.pollSliceMs,
       c.autoDiscoverGateway,
       c.maxReconnectAttempts
-    )
+    ),
+    botHandlersClone(this.handlers)
   )
 }
 
-// Set the text command prefix used by `DiscordBot.matchCommand` (default `"!"`).
+// Set the text command prefix used by `DiscordBot.matchCommand` and `.onCommand` (default `"!"`).
 fun BotBuilder.prefix(this, p: &String): BotBuilder {
   val c = botConfigClone(this.cfg)
   BotBuilder(
@@ -167,7 +703,8 @@ fun BotBuilder.prefix(this, p: &String): BotBuilder {
       c.pollSliceMs,
       c.autoDiscoverGateway,
       c.maxReconnectAttempts
-    )
+    ),
+    botHandlersClone(this.handlers)
   )
 }
 
@@ -187,7 +724,8 @@ fun BotBuilder.presence(this, p: PresenceConfig): BotBuilder {
       c.pollSliceMs,
       c.autoDiscoverGateway,
       c.maxReconnectAttempts
-    )
+    ),
+    botHandlersClone(this.handlers)
   )
 }
 
@@ -219,7 +757,8 @@ fun BotBuilder.gatewayUrl(this, url: &String): BotBuilder {
       c.pollSliceMs,
       false,
       c.maxReconnectAttempts
-    )
+    ),
+    botHandlersClone(this.handlers)
   )
 }
 
@@ -239,7 +778,8 @@ fun BotBuilder.apiBaseUrl(this, url: &String): BotBuilder {
       c.pollSliceMs,
       c.autoDiscoverGateway,
       c.maxReconnectAttempts
-    )
+    ),
+    botHandlersClone(this.handlers)
   )
 }
 
@@ -259,7 +799,8 @@ fun BotBuilder.autoDiscoverGateway(this, on: Bool): BotBuilder {
       c.pollSliceMs,
       on,
       c.maxReconnectAttempts
-    )
+    ),
+    botHandlersClone(this.handlers)
   )
 }
 
@@ -279,7 +820,8 @@ fun BotBuilder.pollSliceMs(this, ms: U64): BotBuilder {
       ms,
       c.autoDiscoverGateway,
       c.maxReconnectAttempts
-    )
+    ),
+    botHandlersClone(this.handlers)
   )
 }
 
@@ -299,6 +841,227 @@ fun BotBuilder.maxReconnectAttempts(this, n: U64): BotBuilder {
       c.pollSliceMs,
       c.autoDiscoverGateway,
       n
+    ),
+    botHandlersClone(this.handlers)
+  )
+}
+
+// ---- Fluent `.on*` Callback Registration (Accepts Both Named Functions & Lambdas!) --------
+
+// Register a callback for `READY` (pass a named function or trailing lambda `{ bot, ready -> ... }`).
+fun BotBuilder.onReady(this, f: Fn<(&BotView, &ReadyData) -> BotActions>): BotBuilder {
+  val h = botHandlersClone(this.handlers)
+  BotBuilder(
+    botConfigClone(this.cfg),
+    BotHandlers(
+      f,
+      h.resumedCb,
+      h.messageCb,
+      h.messageUpdateCb,
+      h.messageDeleteCb,
+      h.interactionCb,
+      h.guildCreateCb,
+      h.errorCb,
+      cloneCommandRoutes(h.commands),
+      cloneSlashRoutes(h.slashCommands)
+    )
+  )
+}
+
+// Register a callback for `RESUMED`.
+fun BotBuilder.onResumed(this, f: Fn<(&BotView) -> BotActions>): BotBuilder {
+  val h = botHandlersClone(this.handlers)
+  BotBuilder(
+    botConfigClone(this.cfg),
+    BotHandlers(
+      h.readyCb,
+      f,
+      h.messageCb,
+      h.messageUpdateCb,
+      h.messageDeleteCb,
+      h.interactionCb,
+      h.guildCreateCb,
+      h.errorCb,
+      cloneCommandRoutes(h.commands),
+      cloneSlashRoutes(h.slashCommands)
+    )
+  )
+}
+
+// Register a callback for every `MESSAGE_CREATE` event.
+fun BotBuilder.onMessage(this, f: Fn<(&BotView, &Message) -> BotActions>): BotBuilder {
+  val h = botHandlersClone(this.handlers)
+  BotBuilder(
+    botConfigClone(this.cfg),
+    BotHandlers(
+      h.readyCb,
+      h.resumedCb,
+      f,
+      h.messageUpdateCb,
+      h.messageDeleteCb,
+      h.interactionCb,
+      h.guildCreateCb,
+      h.errorCb,
+      cloneCommandRoutes(h.commands),
+      cloneSlashRoutes(h.slashCommands)
+    )
+  )
+}
+
+// Register a callback for `MESSAGE_UPDATE`.
+fun BotBuilder.onMessageUpdate(this, f: Fn<(&BotView, &Message) -> BotActions>): BotBuilder {
+  val h = botHandlersClone(this.handlers)
+  BotBuilder(
+    botConfigClone(this.cfg),
+    BotHandlers(
+      h.readyCb,
+      h.resumedCb,
+      h.messageCb,
+      f,
+      h.messageDeleteCb,
+      h.interactionCb,
+      h.guildCreateCb,
+      h.errorCb,
+      cloneCommandRoutes(h.commands),
+      cloneSlashRoutes(h.slashCommands)
+    )
+  )
+}
+
+// Register a callback for `MESSAGE_DELETE`.
+fun BotBuilder.onMessageDelete(
+  this,
+  f: Fn<(&BotView, Snowflake, Snowflake, Snowflake) -> BotActions>
+): BotBuilder {
+  val h = botHandlersClone(this.handlers)
+  BotBuilder(
+    botConfigClone(this.cfg),
+    BotHandlers(
+      h.readyCb,
+      h.resumedCb,
+      h.messageCb,
+      h.messageUpdateCb,
+      f,
+      h.interactionCb,
+      h.guildCreateCb,
+      h.errorCb,
+      cloneCommandRoutes(h.commands),
+      cloneSlashRoutes(h.slashCommands)
+    )
+  )
+}
+
+// Register a prefixed text command handler (e.g. `.onCommand("ping", handlePing)` or
+// `.onCommand("echo") { bot, msg, args -> botActions().reply(msg, args) }`).
+// Command names are matched case-insensitively and bot-authored messages are skipped automatically.
+fun BotBuilder.onCommand(
+  this,
+  name: &String,
+  f: Fn<(&BotView, &Message, &String) -> BotActions>
+): BotBuilder {
+  val h = botHandlersClone(this.handlers)
+  var cmds = cloneCommandRoutes(h.commands)
+  cmds.push(CommandRoute(botLowerAsciiString(name), f))
+  BotBuilder(
+    botConfigClone(this.cfg),
+    BotHandlers(
+      h.readyCb,
+      h.resumedCb,
+      h.messageCb,
+      h.messageUpdateCb,
+      h.messageDeleteCb,
+      h.interactionCb,
+      h.guildCreateCb,
+      h.errorCb,
+      cmds,
+      cloneSlashRoutes(h.slashCommands)
+    )
+  )
+}
+
+// Register a slash command interaction handler by command name (e.g. `.onSlash("hello", handleHello)`
+// or `.onSlash("ping") { bot, inter -> botActions().respond(inter, replyText("Pong!")) }`).
+fun BotBuilder.onSlash(
+  this,
+  name: &String,
+  f: Fn<(&BotView, &Interaction) -> BotActions>
+): BotBuilder {
+  val h = botHandlersClone(this.handlers)
+  var slashes = cloneSlashRoutes(h.slashCommands)
+  slashes.push(SlashRoute(botLowerAsciiString(name), f))
+  BotBuilder(
+    botConfigClone(this.cfg),
+    BotHandlers(
+      h.readyCb,
+      h.resumedCb,
+      h.messageCb,
+      h.messageUpdateCb,
+      h.messageDeleteCb,
+      h.interactionCb,
+      h.guildCreateCb,
+      h.errorCb,
+      cloneCommandRoutes(h.commands),
+      slashes
+    )
+  )
+}
+
+// Register a catch-all callback for every `INTERACTION_CREATE` event.
+fun BotBuilder.onInteraction(this, f: Fn<(&BotView, &Interaction) -> BotActions>): BotBuilder {
+  val h = botHandlersClone(this.handlers)
+  BotBuilder(
+    botConfigClone(this.cfg),
+    BotHandlers(
+      h.readyCb,
+      h.resumedCb,
+      h.messageCb,
+      h.messageUpdateCb,
+      h.messageDeleteCb,
+      f,
+      h.guildCreateCb,
+      h.errorCb,
+      cloneCommandRoutes(h.commands),
+      cloneSlashRoutes(h.slashCommands)
+    )
+  )
+}
+
+// Register a callback for `GUILD_CREATE`.
+fun BotBuilder.onGuildCreate(this, f: Fn<(&BotView, &Guild) -> BotActions>): BotBuilder {
+  val h = botHandlersClone(this.handlers)
+  BotBuilder(
+    botConfigClone(this.cfg),
+    BotHandlers(
+      h.readyCb,
+      h.resumedCb,
+      h.messageCb,
+      h.messageUpdateCb,
+      h.messageDeleteCb,
+      h.interactionCb,
+      f,
+      h.errorCb,
+      cloneCommandRoutes(h.commands),
+      cloneSlashRoutes(h.slashCommands)
+    )
+  )
+}
+
+// Register a callback for Gateway loop errors.
+fun BotBuilder.onError(this, f: Fn<(&BotView, &String) -> BotActions>): BotBuilder {
+  val h = botHandlersClone(this.handlers)
+  BotBuilder(
+    botConfigClone(this.cfg),
+    BotHandlers(
+      h.readyCb,
+      h.resumedCb,
+      h.messageCb,
+      h.messageUpdateCb,
+      h.messageDeleteCb,
+      h.interactionCb,
+      h.guildCreateCb,
+      f,
+      cloneCommandRoutes(h.commands),
+      cloneSlashRoutes(h.slashCommands)
     )
   )
 }
@@ -319,14 +1082,51 @@ private fun botBuildGatewayClient(cfg: &BotConfig, urlOverride: &String): Gatewa
   newGatewayClient(gwCfg)
 }
 
-// Materialize a ready-to-connect `DiscordBot` owning both `GatewayClient` and `RestClient`.
+// Materialize a ready-to-connect `DiscordBot` owning `GatewayClient`, `RestClient`, and registered handlers.
 fun BotBuilder.build(this): DiscordBot {
   val cfg = botConfigClone(this.cfg)
   val gw = botBuildGatewayClient(cfg, "")
   val rest = newRestClient(cfg.token)
     .withApiBaseUrl(cfg.apiBaseUrl)
     .withCaAnchors(cfg.restAnchors)
-  DiscordBot(cfg, gw, rest, null, false)
+  DiscordBot(cfg, gw, rest, botHandlersClone(this.handlers), null, false)
+}
+
+// Build and run the bot synchronously using the `.on*` handlers registered on this builder.
+partial fun BotBuilder.run(
+  this,
+  net: &mut Net,
+  rng: &mut Rng,
+  clock: &mut Clock,
+  out: &mut Out
+): Result<Bool, String> {
+  var bot = this.build()
+  bot.run(net, rng, clock, out)
+}
+
+// Build and run the bot asynchronously (`suspend`) using the `.on*` handlers registered on this builder.
+suspend fun BotBuilder.runAsync(
+  this,
+  net: &mut Net,
+  rng: &mut Rng,
+  clock: &mut Clock,
+  out: &mut Out
+): Result<Bool, String> {
+  var bot = this.build()
+  bot.runAsync(net, rng, clock, out)
+}
+
+// Build and run the bot synchronously using a custom stateful `BotHandler` trait implementation.
+partial fun <H: BotHandler> BotBuilder.runWith(
+  this,
+  net: &mut Net,
+  rng: &mut Rng,
+  clock: &mut Clock,
+  out: &mut Out,
+  handler: &mut H
+): Result<Bool, String> {
+  var bot = this.build()
+  bot.runWith(net, rng, clock, out, handler)
 }
 
 // ---- High-Level DiscordBot ----------------------------------------------------------------
@@ -335,6 +1135,7 @@ data DiscordBot(
   val cfg: BotConfig,
   val gateway: GatewayClient,
   val rest: RestClient,
+  val handlers: BotHandlers,
   val selfUser: User?,
   val running: Bool
 )
@@ -378,7 +1179,261 @@ private fun botPlaceholder(): DiscordBot {
     ),
     newRateLimitStore()
   )
-  DiscordBot(dummyCfg, newGatewayClient(dummyGwCfg), dummyRest, null, false)
+  DiscordBot(dummyCfg, newGatewayClient(dummyGwCfg), dummyRest, emptyBotHandlers(), null, false)
+}
+
+// Capture a pure read-only snapshot of live bot state (`BotView`).
+fun DiscordBot.view(&this): BotView =
+  BotView(
+    this.cfg.prefix.share(),
+    this.gateway.latencyMs(),
+    this.gateway.isReady(),
+    this.selfUser.share()
+  )
+
+// ---- Executing Declarative `BotActions` ---------------------------------------------------
+
+// Execute a batch of `BotActions` over REST / Gateway / stdout in order.
+fun DiscordBot.executeActions(
+  &mut this,
+  net: &mut Net,
+  rng: &mut Rng,
+  clock: &mut Clock,
+  out: &mut Out,
+  actions: &BotActions
+) {
+  for (i in 0u64 until actions.items.len) {
+    val a = actions.items[i].share()
+    when (a) {
+      is BotAction.Log -> {
+        out.println(a.line)
+      }
+      is BotAction.Reply -> {
+        val params = messageBuilder().withContent(a.text).replyTo(a.replyToId)
+        val r = botSendMessageParams(this, net, rng, clock, a.channelId, params)
+        when (r) {
+          is Ok -> {}
+          is Err -> out.println("reply failed: ${r.error}")
+        }
+      }
+      is BotAction.ReplyEmbed -> {
+        val params = messageBuilder().embed(a.embed.share()).replyTo(a.replyToId)
+        val r = botSendMessageParams(this, net, rng, clock, a.channelId, params)
+        when (r) {
+          is Ok -> {}
+          is Err -> out.println("replyEmbed failed: ${r.error}")
+        }
+      }
+      is BotAction.SendText -> {
+        val r = this.sendText(net, rng, clock, a.channelId, a.text)
+        when (r) {
+          is Ok -> {}
+          is Err -> out.println("sendText failed: ${r.error}")
+        }
+      }
+      is BotAction.SendEmbed -> {
+        val r = this.sendEmbed(net, rng, clock, a.channelId, a.embed.share())
+        when (r) {
+          is Ok -> {}
+          is Err -> out.println("sendEmbed failed: ${r.error}")
+        }
+      }
+      is BotAction.React -> {
+        val r = botReactIds(this, net, rng, clock, a.channelId, a.messageId, a.emoji)
+        when (r) {
+          is Ok -> {}
+          is Err -> out.println("react failed: ${r.error}")
+        }
+      }
+      is BotAction.EditMessage -> {
+        val r = this.editMessage(net, rng, clock, a.channelId, a.messageId, a.content, a.embeds)
+        when (r) {
+          is Ok -> {}
+          is Err -> out.println("editMessage failed: ${r.error}")
+        }
+      }
+      is BotAction.DeleteMessage -> {
+        val r = this.deleteMessage(net, rng, clock, a.channelId, a.messageId)
+        when (r) {
+          is Ok -> {}
+          is Err -> out.println("deleteMessage failed: ${r.error}")
+        }
+      }
+      is BotAction.RespondInteraction -> {
+        val r = botRespondRaw(this, net, rng, clock, a.interactionId, a.interactionToken, a.response)
+        when (r) {
+          is Ok -> {}
+          is Err -> out.println("respondInteraction failed: ${r.error}")
+        }
+      }
+      is BotAction.UpdatePresence -> {
+        val r = this.updatePresence(net, rng, a.presence)
+        when (r) {
+          is Ok -> {}
+          is Err -> out.println("updatePresence failed: ${r.error}")
+        }
+      }
+      is BotAction.Stop -> {
+        this.stop()
+      }
+    }
+  }
+}
+
+// ---- Handler Dispatch & Managed Event Loops -----------------------------------------------
+
+// Dispatch a single `GatewayEvent` into any `BotHandler` implementation.
+fun <H: BotHandler> DiscordBot.dispatchWith(
+  &mut this,
+  net: &mut Net,
+  rng: &mut Rng,
+  clock: &mut Clock,
+  out: &mut Out,
+  handler: &mut H,
+  ev: &GatewayEvent
+) {
+  when (ev) {
+    is GatewayEvent.Ready -> {
+      handler.onReady(this, net, rng, clock, out, ev.ready)
+    }
+    is GatewayEvent.Resumed -> {
+      handler.onResumed(this, net, rng, clock, out)
+    }
+    is GatewayEvent.MessageCreate -> {
+      val msg = ev.message.share()
+      handler.onMessage(this, net, rng, clock, out, msg)
+      val cmdOpt = this.matchCommand(msg)
+      if (cmdOpt != null) {
+        val cmd: ParsedCommand = cmdOpt
+        handler.onCommand(this, net, rng, clock, out, msg, cmd)
+      }
+    }
+    is GatewayEvent.MessageUpdate -> {
+      handler.onMessageUpdate(this, net, rng, clock, out, ev.message)
+    }
+    is GatewayEvent.MessageDelete -> {
+      handler.onMessageDelete(this, net, rng, clock, out, ev.id, ev.channelId, ev.guildId)
+    }
+    is GatewayEvent.InteractionCreate -> {
+      handler.onInteraction(this, net, rng, clock, out, ev.interaction)
+    }
+    is GatewayEvent.GuildCreate -> {
+      handler.onGuildCreate(this, net, rng, clock, out, ev.guild)
+    }
+    else -> {}
+  }
+}
+
+// Dispatch a single `GatewayEvent` into the bot's registered `.on*` handlers.
+fun DiscordBot.dispatchEvent(
+  &mut this,
+  net: &mut Net,
+  rng: &mut Rng,
+  clock: &mut Clock,
+  out: &mut Out,
+  ev: &GatewayEvent
+) {
+  var h = botHandlersClone(this.handlers)
+  this.dispatchWith(net, rng, clock, out, h, ev)
+}
+
+// Connect, trap SIGINT/SIGTERM, run the event loop dispatching every event into `handler`,
+// and shut down cleanly with RFC 6455 Close 1000 on exit.
+partial fun <H: BotHandler> DiscordBot.runWith(
+  &mut this,
+  net: &mut Net,
+  rng: &mut Rng,
+  clock: &mut Clock,
+  out: &mut Out,
+  handler: &mut H
+): Result<Bool, String> {
+  net.trapSignals()
+  val connRes = this.connect(net, rng, clock)
+  when (connRes) {
+    is Ok -> {}
+    is Err -> return Err(connRes.error.share())
+  }
+
+  var loopErr = ""
+  while (this.isRunning() && net.stopped() == 0u64) {
+    val evRes = this.nextEvent(net, rng, clock)
+    when (evRes) {
+      is Err -> {
+        val reason = evRes.error.share()
+        handler.onError(this, out, reason)
+        loopErr = reason
+        break
+      }
+      is Ok -> {
+        val evOpt = evRes.value.share()
+        if (evOpt != null) {
+          val ev: GatewayEvent = evOpt
+          this.dispatchWith(net, rng, clock, out, handler, ev)
+        }
+      }
+    }
+  }
+
+  this.shutdown(net, rng)
+  if (loopErr.utf8.len > 0u64) {
+    return Err(loopErr)
+  }
+  Ok(true)
+}
+
+// Run synchronously using the fluent `.on*` handlers attached to this `DiscordBot`.
+partial fun DiscordBot.run(
+  &mut this,
+  net: &mut Net,
+  rng: &mut Rng,
+  clock: &mut Clock,
+  out: &mut Out
+): Result<Bool, String> {
+  var h = botHandlersClone(this.handlers)
+  this.runWith(net, rng, clock, out, h)
+}
+
+// Run asynchronously (`suspend`) using the fluent `.on*` handlers attached to this `DiscordBot`.
+suspend fun DiscordBot.runAsync(
+  &mut this,
+  net: &mut Net,
+  rng: &mut Rng,
+  clock: &mut Clock,
+  out: &mut Out
+): Result<Bool, String> {
+  net.trapSignals()
+  val connRes = this.connectAsync(net, rng, clock)
+  when (connRes) {
+    is Ok -> {}
+    is Err -> return Err(connRes.error.share())
+  }
+
+  var h = botHandlersClone(this.handlers)
+  var loopErr = ""
+  while (this.isRunning() && net.stopped() == 0u64) {
+    val evRes = this.nextEventAsync(net, rng, clock)
+    when (evRes) {
+      is Err -> {
+        val reason = evRes.error.share()
+        h.onError(this, out, reason)
+        loopErr = reason
+        break
+      }
+      is Ok -> {
+        val evOpt = evRes.value.share()
+        if (evOpt != null) {
+          val ev: GatewayEvent = evOpt
+          this.dispatchWith(net, rng, clock, out, h, ev)
+        }
+      }
+    }
+  }
+
+  this.shutdownAsync(net, rng)
+  if (loopErr.utf8.len > 0u64) {
+    return Err(loopErr)
+  }
+  Ok(true)
 }
 
 // ---- Lifecycle (Sync) ---------------------------------------------------------------------
@@ -394,6 +1449,7 @@ fun DiscordBot.connect(
   val cfg = botConfigClone(this.cfg)
   var gw = this.gateway.share()
   var rest = this.rest.share()
+  val handlers = botHandlersClone(this.handlers)
   val selfU = this.selfUser.share()
   var run = this.running
   this = botPlaceholder()
@@ -407,7 +1463,7 @@ fun DiscordBot.connect(
         gw = botBuildGatewayClient(cfg, discovered)
       }
       is Err -> {
-        this = DiscordBot(cfg, gw, rest, selfU, run)
+        this = DiscordBot(cfg, gw, rest, handlers, selfU, run)
         return Err("failed to discover Discord gateway URL: ${discRes.error}")
       }
     }
@@ -417,11 +1473,11 @@ fun DiscordBot.connect(
   when (cr) {
     is Ok -> {
       run = true
-      this = DiscordBot(cfg, gw, rest, selfU, run)
+      this = DiscordBot(cfg, gw, rest, handlers, selfU, run)
       Ok(cr.value)
     }
     is Err -> {
-      this = DiscordBot(cfg, gw, rest, selfU, run)
+      this = DiscordBot(cfg, gw, rest, handlers, selfU, run)
       Err(cr.error.share())
     }
   }
@@ -438,6 +1494,7 @@ fun DiscordBot.nextEvent(
   val cfg = botConfigClone(this.cfg)
   var gw = this.gateway.share()
   val rest = this.rest.share()
+  val handlers = botHandlersClone(this.handlers)
   var selfU = this.selfUser.share()
   var run = this.running
   this = botPlaceholder()
@@ -454,17 +1511,17 @@ fun DiscordBot.nextEvent(
           }
           else -> {}
         }
-        this = DiscordBot(cfg, gw, rest, selfU, run)
+        this = DiscordBot(cfg, gw, rest, handlers, selfU, run)
         return Ok(ev)
       }
-      this = DiscordBot(cfg, gw, rest, selfU, run)
+      this = DiscordBot(cfg, gw, rest, handlers, selfU, run)
       Ok(null)
     }
     is Err -> {
       if (gw.state() == GatewayState.ClosedFatal) {
         run = false
       }
-      this = DiscordBot(cfg, gw, rest, selfU, run)
+      this = DiscordBot(cfg, gw, rest, handlers, selfU, run)
       Err(stepRes.error.share())
     }
   }
@@ -475,11 +1532,12 @@ fun DiscordBot.shutdown(&mut this, net: &mut Net, rng: &mut Rng) {
   val cfg = botConfigClone(this.cfg)
   var gw = this.gateway.share()
   val rest = this.rest.share()
+  val handlers = botHandlersClone(this.handlers)
   val selfU = this.selfUser.share()
   this = botPlaceholder()
 
   gw.disconnect(net, rng)
-  this = DiscordBot(cfg, gw, rest, selfU, false)
+  this = DiscordBot(cfg, gw, rest, handlers, selfU, false)
 }
 
 // ---- Lifecycle (Suspend Async) ------------------------------------------------------------
@@ -494,6 +1552,7 @@ suspend fun DiscordBot.connectAsync(
   val cfg = botConfigClone(this.cfg)
   var gw = this.gateway.share()
   var rest = this.rest.share()
+  val handlers = botHandlersClone(this.handlers)
   val selfU = this.selfUser.share()
   var run = this.running
   this = botPlaceholder()
@@ -507,7 +1566,7 @@ suspend fun DiscordBot.connectAsync(
         gw = botBuildGatewayClient(cfg, discovered)
       }
       is Err -> {
-        this = DiscordBot(cfg, gw, rest, selfU, run)
+        this = DiscordBot(cfg, gw, rest, handlers, selfU, run)
         return Err("failed to discover Discord gateway URL: ${discRes.error}")
       }
     }
@@ -517,11 +1576,11 @@ suspend fun DiscordBot.connectAsync(
   when (cr) {
     is Ok -> {
       run = true
-      this = DiscordBot(cfg, gw, rest, selfU, run)
+      this = DiscordBot(cfg, gw, rest, handlers, selfU, run)
       Ok(cr.value)
     }
     is Err -> {
-      this = DiscordBot(cfg, gw, rest, selfU, run)
+      this = DiscordBot(cfg, gw, rest, handlers, selfU, run)
       Err(cr.error.share())
     }
   }
@@ -537,6 +1596,7 @@ suspend fun DiscordBot.nextEventAsync(
   val cfg = botConfigClone(this.cfg)
   var gw = this.gateway.share()
   val rest = this.rest.share()
+  val handlers = botHandlersClone(this.handlers)
   var selfU = this.selfUser.share()
   var run = this.running
   this = botPlaceholder()
@@ -553,17 +1613,17 @@ suspend fun DiscordBot.nextEventAsync(
           }
           else -> {}
         }
-        this = DiscordBot(cfg, gw, rest, selfU, run)
+        this = DiscordBot(cfg, gw, rest, handlers, selfU, run)
         return Ok(ev)
       }
-      this = DiscordBot(cfg, gw, rest, selfU, run)
+      this = DiscordBot(cfg, gw, rest, handlers, selfU, run)
       Ok(null)
     }
     is Err -> {
       if (gw.state() == GatewayState.ClosedFatal) {
         run = false
       }
-      this = DiscordBot(cfg, gw, rest, selfU, run)
+      this = DiscordBot(cfg, gw, rest, handlers, selfU, run)
       Err(stepRes.error.share())
     }
   }
@@ -574,14 +1634,36 @@ suspend fun DiscordBot.shutdownAsync(&mut this, net: &mut Net, rng: &mut Rng) {
   val cfg = botConfigClone(this.cfg)
   var gw = this.gateway.share()
   val rest = this.rest.share()
+  val handlers = botHandlersClone(this.handlers)
   val selfU = this.selfUser.share()
   this = botPlaceholder()
 
   gw.disconnectAsync(net, rng)
-  this = DiscordBot(cfg, gw, rest, selfU, false)
+  this = DiscordBot(cfg, gw, rest, handlers, selfU, false)
 }
 
-// ---- REST Messaging, Reactions & Slash Commands -------------------------------------------
+// ---- REST Messaging, Reactions, Presence & Slash Commands ---------------------------------
+
+private fun botSendMessageParams(
+  bot: &mut DiscordBot,
+  net: &mut Net,
+  rng: &mut Rng,
+  clock: &mut Clock,
+  channelId: Snowflake,
+  params: &CreateMessageParams
+): Result<Message, String> {
+  val cfg = botConfigClone(bot.cfg)
+  val gw = bot.gateway.share()
+  var rest = bot.rest.share()
+  val handlers = botHandlersClone(bot.handlers)
+  val selfU = bot.selfUser.share()
+  val run = bot.running
+  bot = botPlaceholder()
+
+  val res = rest.sendMessage(net, rng, clock, channelId, params)
+  bot = DiscordBot(cfg, gw, rest, handlers, selfU, run)
+  res
+}
 
 // Reply to `msg` in its channel with a message reference (`replyTo(msg.id)`).
 fun DiscordBot.reply(
@@ -592,17 +1674,8 @@ fun DiscordBot.reply(
   msg: &Message,
   text: &String
 ): Result<Message, String> {
-  val cfg = botConfigClone(this.cfg)
-  val gw = this.gateway.share()
-  var rest = this.rest.share()
-  val selfU = this.selfUser.share()
-  val run = this.running
-  this = botPlaceholder()
-
   val params = messageBuilder().withContent(text).replyTo(msg.id)
-  val res = rest.sendMessage(net, rng, clock, msg.channelId, params)
-  this = DiscordBot(cfg, gw, rest, selfU, run)
-  res
+  botSendMessageParams(this, net, rng, clock, msg.channelId, params)
 }
 
 // Reply to `msg` in its channel with a rich `Embed` and message reference (`replyTo(msg.id)`).
@@ -614,17 +1687,8 @@ fun DiscordBot.replyEmbed(
   msg: &Message,
   e: Embed
 ): Result<Message, String> {
-  val cfg = botConfigClone(this.cfg)
-  val gw = this.gateway.share()
-  var rest = this.rest.share()
-  val selfU = this.selfUser.share()
-  val run = this.running
-  this = botPlaceholder()
-
   val params = messageBuilder().embed(e).replyTo(msg.id)
-  val res = rest.sendMessage(net, rng, clock, msg.channelId, params)
-  this = DiscordBot(cfg, gw, rest, selfU, run)
-  res
+  botSendMessageParams(this, net, rng, clock, msg.channelId, params)
 }
 
 // Send a plain text message to `channelId`.
@@ -639,12 +1703,13 @@ fun DiscordBot.sendText(
   val cfg = botConfigClone(this.cfg)
   val gw = this.gateway.share()
   var rest = this.rest.share()
+  val handlers = botHandlersClone(this.handlers)
   val selfU = this.selfUser.share()
   val run = this.running
   this = botPlaceholder()
 
   val res = rest.sendText(net, rng, clock, channelId, text)
-  this = DiscordBot(cfg, gw, rest, selfU, run)
+  this = DiscordBot(cfg, gw, rest, handlers, selfU, run)
   res
 }
 
@@ -660,12 +1725,81 @@ fun DiscordBot.sendEmbed(
   val cfg = botConfigClone(this.cfg)
   val gw = this.gateway.share()
   var rest = this.rest.share()
+  val handlers = botHandlersClone(this.handlers)
   val selfU = this.selfUser.share()
   val run = this.running
   this = botPlaceholder()
 
   val res = rest.sendEmbed(net, rng, clock, channelId, e)
-  this = DiscordBot(cfg, gw, rest, selfU, run)
+  this = DiscordBot(cfg, gw, rest, handlers, selfU, run)
+  res
+}
+
+// Edit a message in `channelId`.
+fun DiscordBot.editMessage(
+  &mut this,
+  net: &mut Net,
+  rng: &mut Rng,
+  clock: &mut Clock,
+  channelId: Snowflake,
+  messageId: Snowflake,
+  content: &String,
+  embeds: &Buf<Embed>
+): Result<Message, String> {
+  val cfg = botConfigClone(this.cfg)
+  val gw = this.gateway.share()
+  var rest = this.rest.share()
+  val handlers = botHandlersClone(this.handlers)
+  val selfU = this.selfUser.share()
+  val run = this.running
+  this = botPlaceholder()
+
+  val res = rest.editMessage(net, rng, clock, channelId, messageId, content, embeds)
+  this = DiscordBot(cfg, gw, rest, handlers, selfU, run)
+  res
+}
+
+// Delete a message in `channelId`.
+fun DiscordBot.deleteMessage(
+  &mut this,
+  net: &mut Net,
+  rng: &mut Rng,
+  clock: &mut Clock,
+  channelId: Snowflake,
+  messageId: Snowflake
+): Result<Bool, String> {
+  val cfg = botConfigClone(this.cfg)
+  val gw = this.gateway.share()
+  var rest = this.rest.share()
+  val handlers = botHandlersClone(this.handlers)
+  val selfU = this.selfUser.share()
+  val run = this.running
+  this = botPlaceholder()
+
+  val res = rest.deleteMessage(net, rng, clock, channelId, messageId)
+  this = DiscordBot(cfg, gw, rest, handlers, selfU, run)
+  res
+}
+
+private fun botReactIds(
+  bot: &mut DiscordBot,
+  net: &mut Net,
+  rng: &mut Rng,
+  clock: &mut Clock,
+  channelId: Snowflake,
+  messageId: Snowflake,
+  emoji: &String
+): Result<Bool, String> {
+  val cfg = botConfigClone(bot.cfg)
+  val gw = bot.gateway.share()
+  var rest = bot.rest.share()
+  val handlers = botHandlersClone(bot.handlers)
+  val selfU = bot.selfUser.share()
+  val run = bot.running
+  bot = botPlaceholder()
+
+  val res = rest.createReaction(net, rng, clock, channelId, messageId, emoji)
+  bot = DiscordBot(cfg, gw, rest, handlers, selfU, run)
   res
 }
 
@@ -677,16 +1811,28 @@ fun DiscordBot.react(
   clock: &mut Clock,
   msg: &Message,
   emoji: &String
-): Result<Bool, String> {
-  val cfg = botConfigClone(this.cfg)
-  val gw = this.gateway.share()
-  var rest = this.rest.share()
-  val selfU = this.selfUser.share()
-  val run = this.running
-  this = botPlaceholder()
+): Result<Bool, String> =
+  botReactIds(this, net, rng, clock, msg.channelId, msg.id, emoji)
 
-  val res = rest.createReaction(net, rng, clock, msg.channelId, msg.id, emoji)
-  this = DiscordBot(cfg, gw, rest, selfU, run)
+private fun botRespondRaw(
+  bot: &mut DiscordBot,
+  net: &mut Net,
+  rng: &mut Rng,
+  clock: &mut Clock,
+  interactionId: Snowflake,
+  interactionToken: &String,
+  resp: &InteractionResponse
+): Result<Bool, String> {
+  val cfg = botConfigClone(bot.cfg)
+  val gw = bot.gateway.share()
+  var rest = bot.rest.share()
+  val handlers = botHandlersClone(bot.handlers)
+  val selfU = bot.selfUser.share()
+  val run = bot.running
+  bot = botPlaceholder()
+
+  val res = rest.respondInteraction(net, rng, clock, interactionId, interactionToken, resp)
+  bot = DiscordBot(cfg, gw, rest, handlers, selfU, run)
   res
 }
 
@@ -698,16 +1844,26 @@ fun DiscordBot.respond(
   clock: &mut Clock,
   interaction: &Interaction,
   resp: &InteractionResponse
+): Result<Bool, String> =
+  botRespondRaw(this, net, rng, clock, interaction.id, interaction.token, resp)
+
+// Send a Gateway OP 3 Presence Update.
+fun DiscordBot.updatePresence(
+  &mut this,
+  net: &mut Net,
+  rng: &mut Rng,
+  presence: &PresenceConfig
 ): Result<Bool, String> {
   val cfg = botConfigClone(this.cfg)
-  val gw = this.gateway.share()
-  var rest = this.rest.share()
+  var gw = this.gateway.share()
+  val rest = this.rest.share()
+  val handlers = botHandlersClone(this.handlers)
   val selfU = this.selfUser.share()
   val run = this.running
   this = botPlaceholder()
 
-  val res = rest.respondInteraction(net, rng, clock, interaction.id, interaction.token, resp)
-  this = DiscordBot(cfg, gw, rest, selfU, run)
+  val res = gw.updatePresence(net, rng, presence)
+  this = DiscordBot(cfg, gw, rest, handlers, selfU, run)
   res
 }
 
@@ -723,12 +1879,13 @@ fun DiscordBot.registerGlobalCommand(
   val cfg = botConfigClone(this.cfg)
   val gw = this.gateway.share()
   var rest = this.rest.share()
+  val handlers = botHandlersClone(this.handlers)
   val selfU = this.selfUser.share()
   val run = this.running
   this = botPlaceholder()
 
   val res = rest.registerGlobalCommand(net, rng, clock, appId, cmd)
-  this = DiscordBot(cfg, gw, rest, selfU, run)
+  this = DiscordBot(cfg, gw, rest, handlers, selfU, run)
   res
 }
 
@@ -745,12 +1902,13 @@ fun DiscordBot.registerGuildCommand(
   val cfg = botConfigClone(this.cfg)
   val gw = this.gateway.share()
   var rest = this.rest.share()
+  val handlers = botHandlersClone(this.handlers)
   val selfU = this.selfUser.share()
   val run = this.running
   this = botPlaceholder()
 
   val res = rest.registerGuildCommand(net, rng, clock, appId, guildId, cmd)
-  this = DiscordBot(cfg, gw, rest, selfU, run)
+  this = DiscordBot(cfg, gw, rest, handlers, selfU, run)
   res
 }
 
@@ -771,6 +1929,7 @@ fun DiscordBot.stop(&mut this) {
     botConfigClone(this.cfg),
     this.gateway.share(),
     this.rest.share(),
+    botHandlersClone(this.handlers),
     this.selfUser.share(),
     false
   )
