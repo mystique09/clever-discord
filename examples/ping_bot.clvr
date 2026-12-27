@@ -35,7 +35,7 @@ fun handleInfo(bot: &BotView, msg: &Message, args: &String): BotActions {
   botActions().replyEmbed(msg, infoCard)
 }
 
-partial fun main(io: Io): U64 {
+partial fun main(io: Io): U8 {
   var net = io.net
   var rng = io.rng
   var clock = io.clock
@@ -46,12 +46,12 @@ partial fun main(io: Io): U64 {
   val tokBytes = args.env(b"DISCORD_TOKEN")
   if (tokBytes == null) {
     err.println("error: set DISCORD_TOKEN environment variable")
-    return 1u64
+    return 1u8
   }
   val token = String.fromUtf8(tokBytes) ?: ""
   if (token.utf8.len == 0u64) {
     err.println("error: DISCORD_TOKEN is empty or invalid UTF-8")
-    return 1u64
+    return 1u8
   }
 
   val version = CLEVER_DISCORD_VERSION
@@ -84,11 +84,11 @@ partial fun main(io: Io): U64 {
   when (runRes) {
     is Ok -> {
       out.println("Shut down cleanly.")
-      0u64
+      0u8
     }
     is Err -> {
       err.println("Bot exited with error: ${runRes.error}")
-      1u64
+      1u8
     }
   }
 }

@@ -461,7 +461,7 @@ private data MockTestOutcome(
   val cliErr: String
 )
 
-suspend fun main(io: Io): U64 {
+suspend fun main(io: Io): U8 {
   val (netSrv0, netCli0) = io.net.split()
   var netSrv = netSrv0
   var netCli = netCli0
@@ -487,16 +487,16 @@ suspend fun main(io: Io): U64 {
     if (srvErr.utf8.len > 0u64) {
       err.println("FAIL (server): ${srvErr}")
     }
-    return 1u64
+    return 1u8
   }
   if (srvErr.utf8.len > 0u64) {
     err.println("FAIL (server): ${srvErr}")
-    return 1u64
+    return 1u8
   }
 
   out.println("PASS: OP_HELLO -> OP_IDENTIFY -> READY -> OP_HEARTBEAT/ACK")
   out.println("PASS: MESSAGE_CREATE (!ping) + INTERACTION_CREATE (/hello name=CleverLang)")
   out.println("PASS: OP_RECONNECT -> OP_RESUME -> RESUMED -> Close 1000")
   out.println("ALL MOCK GATEWAY TESTS PASSED")
-  0u64
+  0u8
 }

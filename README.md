@@ -28,7 +28,7 @@ fun handlePing(bot: &BotView, msg: &Message, args: &String): BotActions =
     .reply(msg, "Pong! Gateway latency: ${bot.latencyMs}ms")
     .react(msg, "🏓")
 
-partial fun main(io: Io): U64 {
+partial fun main(io: Io): U8 {
   var net = io.net
   var rng = io.rng
   var clock = io.clock
@@ -36,7 +36,7 @@ partial fun main(io: Io): U64 {
   var err = io.err
 
   val tokBytes = io.args.env(b"DISCORD_TOKEN")
-  if (tokBytes == null) { err.println("set DISCORD_TOKEN"); return 1u64 }
+  if (tokBytes == null) { err.println("set DISCORD_TOKEN"); return 1u8 }
   val token = String.fromUtf8(tokBytes) ?: ""
 
   val res = discordBot(token)
@@ -55,7 +55,7 @@ partial fun main(io: Io): U64 {
     }
     .run(net, rng, clock, out)
 
-  when (res) { is Ok -> 0u64; is Err -> { err.println(res.error); 1u64 } }
+  when (res) { is Ok -> 0u8; is Err -> { err.println(res.error); 1u8 } }
 }
 ```
 
@@ -121,7 +121,7 @@ DISCORD_TOKEN="your-bot-token" DISCORD_APP_ID="123456789012345678" DISCORD_GUILD
 
 On **Windows**:
 - `clever check` and `clever test` run natively with full type-checking, effect checking, and property-based law testing (see [Verification](#verification) below).
-- CleverLang's built-in `cleverlibc` native network runtime targets POSIX (Linux/macOS); on Windows, compiled C output (`clever c <file> -o out.c --caps=host`) can be linked against a lightweight Winsock2 host harness for live socket runs, or cross-compiled directly for Linux via `clever c <file> --exe --platform linux-x86_64 -o prog`.
+- CleverLang `0.4.3`'s bundled `clever_io.c` native network runtime targets **POSIX** (`arpa/inet.h` — Linux / macOS / WSL2), so running `clever c <file> --exe` directly on native Windows will fail during C compilation on `<arpa/inet.h>`. To run native bot executables on a Windows machine, build inside **WSL2 / Linux** (or emit host-capability C via `clever c <file> -o out.c --caps=host` and link with a Winsock2 host harness). Cross-compiling with `--platform linux-x86_64` requires a prebuilt Linux target pack in your CleverLang installation.
 
 ## Verification
 

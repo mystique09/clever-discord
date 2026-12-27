@@ -117,7 +117,7 @@ private fun registerCmd(
   bot.registerGlobalCommand(net, rng, clock, appId, cmd)
 }
 
-partial fun main(io: Io): U64 {
+partial fun main(io: Io): U8 {
   var net = io.net
   var rng = io.rng
   var clock = io.clock
@@ -128,19 +128,19 @@ partial fun main(io: Io): U64 {
   val token = readEnvString(args, b"DISCORD_TOKEN")
   if (token == null) {
     err.println("error: set DISCORD_TOKEN environment variable")
-    return 1u64
+    return 1u8
   }
   val appIdStr = readEnvString(args, b"DISCORD_APP_ID")
   if (appIdStr == null) {
     err.println("error: set DISCORD_APP_ID environment variable")
-    return 1u64
+    return 1u8
   }
   val appIdRes = parseSnowflake(appIdStr)
   val appId = when (appIdRes) {
     is Ok -> appIdRes.value
     is Err -> {
       err.println("error: invalid DISCORD_APP_ID (${appIdRes.error})")
-      return 1u64
+      return 1u8
     }
   }
 
@@ -152,7 +152,7 @@ partial fun main(io: Io): U64 {
       is Ok -> { guildIdOpt = gRes.value }
       is Err -> {
         err.println("error: invalid DISCORD_GUILD_ID (${gRes.error})")
-        return 1u64
+        return 1u8
       }
     }
   }
@@ -177,7 +177,7 @@ partial fun main(io: Io): U64 {
     is Ok -> out.println("Registered /hello successfully.")
     is Err -> {
       err.println("Failed to register /hello: ${regHello.error}")
-      return 1u64
+      return 1u8
     }
   }
 
@@ -186,7 +186,7 @@ partial fun main(io: Io): U64 {
     is Ok -> out.println("Registered /echo successfully.")
     is Err -> {
       err.println("Failed to register /echo: ${regEcho.error}")
-      return 1u64
+      return 1u8
     }
   }
 
@@ -196,11 +196,11 @@ partial fun main(io: Io): U64 {
   when (runRes) {
     is Ok -> {
       out.println("Shut down cleanly (served ${handler.greetings} greetings, ${handler.echoes} echoes).")
-      0u64
+      0u8
     }
     is Err -> {
       err.println("Slash bot exited with error: ${runRes.error}")
-      1u64
+      1u8
     }
   }
 }

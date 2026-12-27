@@ -10,7 +10,7 @@ import clever_ws.{CLOSE_NORMAL, WsMessage, wsClient}
 //         (verifies TLS 1.3 + Google Trust Services WE1 P-256 + RFC 6455 WSS Upgrade),
 //         reads OP 10 Hello, checks `heartbeat_interval > 0`, and closes cleanly with Close 1000.
 
-fun main(io: Io): U64 {
+fun main(io: Io): U8 {
   var net = io.net
   var rng = io.rng
   var clock = io.clock
@@ -24,7 +24,7 @@ fun main(io: Io): U64 {
     is Ok -> gwRes.value.share()
     is Err -> {
       err.println("FAIL Step 1 (REST GET /gateway): ${gwRes.error}")
-      return 1u64
+      return 1u8
     }
   }
   val wsUrl = normalizeGatewayUrl(discoveredUrl)
@@ -42,7 +42,7 @@ fun main(io: Io): U64 {
     is Ok -> connRes.value.share()
     is Err -> {
       err.println("FAIL Step 2 (WSS connect): ${connRes.error}")
-      return 1u64
+      return 1u8
     }
   }
 
@@ -52,13 +52,13 @@ fun main(io: Io): U64 {
     is Err -> {
       conn.close(net)
       err.println("FAIL Step 2 (recv OP_HELLO): ${frameRes.error}")
-      return 1u64
+      return 1u8
     }
   }
   if (msgOpt == null) {
     conn.close(net)
     err.println("FAIL Step 2: timed out waiting for OP_HELLO")
-    return 1u64
+    return 1u8
   }
 
   val msg: WsMessage = msgOpt
@@ -67,7 +67,7 @@ fun main(io: Io): U64 {
     else -> {
       conn.close(net)
       err.println("FAIL Step 2: expected Text WebSocket frame for OP_HELLO")
-      return 1u64
+      return 1u8
     }
   }
 
@@ -77,13 +77,13 @@ fun main(io: Io): U64 {
     is Err -> {
       conn.close(net)
       err.println("FAIL Step 2 (decodeGatewayEnvelope): ${envRes.error}")
-      return 1u64
+      return 1u8
     }
   }
   if (env.op != OP_HELLO) {
     conn.close(net)
     err.println("FAIL Step 2: expected OP_HELLO (10), got op=${env.op}")
-    return 1u64
+    return 1u8
   }
 
   val hbRes = decodeHelloIntervalMs(env.dataJson)
@@ -92,18 +92,18 @@ fun main(io: Io): U64 {
     is Err -> {
       conn.close(net)
       err.println("FAIL Step 2 (decodeHelloIntervalMs): ${hbRes.error}")
-      return 1u64
+      return 1u8
     }
   }
   if (intervalMs == 0u64) {
     conn.close(net)
     err.println("FAIL Step 2: heartbeat_interval must be > 0")
-    return 1u64
+    return 1u8
   }
 
   val _ = conn.sendClose(net, rng, CLOSE_NORMAL, "probe complete")
   conn.close(net)
 
   out.println("LIVE DISCORD PROBE PASSED (heartbeat_interval=${intervalMs}ms)")
-  0u64
+  0u8
 }
