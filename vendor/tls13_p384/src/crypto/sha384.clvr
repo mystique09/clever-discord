@@ -1,0 +1,62 @@
+package tls13_p384
+
+import crypto.hash.sha512CompressHw
+
+// SHA-384 over public data (FIPS 180-4 §6.5) on crypto's SHA-512 compression function,
+// for ECDSA P-384 with SHA-384 certificate and CertificateVerify hashes.
+// Adapted from cleverlang/clever-libs crypto/x509/src/hash.clvr (Apache-2.0 WITH LLVM-exception).
+// Every length counter wraps and every range check is visible to the `@noabort(strict)` prover.
+
+private const H384: Array<U64, 8> = [
+  0xcbbb9d5dc1059ed8u64, 0x629a292a367cd507u64,
+  0x9159015a3070dd17u64, 0x152fecd8f70e5939u64,
+  0x67332667ffc00b31u64, 0x8eb44a8768581511u64,
+  0xdb0c2e0d64f98fa7u64, 0x47b5481dbefa4fa4u64
+]
+
+private fun absorb384(st: &mut Array<U64, 8>, p: &mut Array<U8, 128>, used: U64, m: &Bytes): U64 {
+  if (used >= 128u64) { return 0u64 }
+  var i = 0u64
+  var u = used
+  if (u > 0u64) {
+    val room = 128u64 - u
+    val take = if (m.len < room) { m.len } else { room }
+    for (j in 0u64 until take) { if (u +% j < 128u64 && j < m.len) { p[u +% j] = m[j] } }
+    u = u +% take
+    i = take
+    if (u < 128u64) { return u }
+    sha512CompressHw(st, p)
+    u = 0u64
+  }
+  if (i > m.len) { return 0u64 }
+  val whole = (m.len - i) / 128u64
+  for (k in 0u64 until whole) {
+    val at = i +% 128u64 *% k
+    if (at <= m.len && 128u64 <= m.len - at) { sha512CompressHw(st, m.sub(at, 128u64)) }
+  }
+  val done = i +% 128u64 *% whole
+  if (done > m.len) { return 0u64 }
+  val rest = m.len - done
+  for (j in 0u64 until rest) { if (j < 128u64 && done +% j < m.len) { p[j] = m[done +% j] } }
+  rest
+}
+
+// out = SHA-384(a || b) (FIPS 180-4 §6.5: SHA-512's compression from H384, first 48 bytes)
+fun sha384Pub(out: &mut Array<U8, 48>, a: &Bytes, b: &Bytes) {
+  var st = H384
+  var p: Array<U8, 128> = [0; 128]
+  val u1 = absorb384(st, p, 0u64, a)
+  val used = absorb384(st, p, u1, b)
+  val total = a.len +% b.len
+  if (used >= 128u64) { return }
+  p[used] = 0x80u8
+  for (j in used +% 1u64 until 128u64) { p[j] = 0u8 }
+  if (used >= 112u64) {
+    sha512CompressHw(st, p)
+    p.fill(0u8)
+  }
+  p.storeBe64(112u64, total >> 61)
+  p.storeBe64(120u64, total << 3)
+  sha512CompressHw(st, p)
+  for (i in 0u64 until 6u64) { out.storeBe64(8u64 *% i, st[i]) }
+}

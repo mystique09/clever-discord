@@ -1,0 +1,20 @@
+clever-tls13, TLS 1.3 in CleverLang
+Copyright 2026 betterclever
+
+Licensed under the Apache License, Version 2.0, with LLVM Exceptions
+(SPDX: Apache-2.0 WITH LLVM-exception). See LICENSE. The license applies to every
+version of this repository, including every commit made before LICENSE was added.
+vendor/ holds CleverLang standard library packages under the same license.
+
+Third-party material
+--------------------
+RFC 8448 example handshake traces (IETF Trust): tests/vectors/rfc8448-*.txt
+  (used by the test suite only).
+
+Derived additions in tls13_p384
+-------------------------------
+ECDSA P-384 verification (src/crypto/p384.clvr) and SHA-384 public-data hashing
+(src/crypto/sha384.clvr) adapted from clever-x509 (cleverlang/clever-libs/crypto/x509),
+Copyright 2026 betterclever, licensed under Apache-2.0 WITH LLVM-exception.
+Extended X.509 and TLS 1.3 handshake support for ECDSA P-384 + ecdsa-with-SHA384
+(OID 1.3.132.0.34, signature OID 1.2.840.10045.4.3.3, TLS SignatureScheme 0x0503).
