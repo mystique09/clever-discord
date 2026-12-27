@@ -1,4 +1,4 @@
-# clever-discord
+# clever-discord (`v0.1.0`)
 
 > [!WARNING]
 > **Experimental — Not Production-Ready.** This library targets CleverLang `0.4` (beta) and relies on custom pure-CleverLang Gateway/REST clients and a vendored pure-CleverLang TLS 1.3 (`P-384`) engine (`vendor/tls13_p384`) that have not undergone a formal security audit. CleverLang's native `Net` runtime is currently POSIX-only (Linux/macOS), Voice is not implemented, and APIs may change before `1.0`. Use for experimentation, learning, and prototyping rather than production workloads.
@@ -10,7 +10,7 @@ Pure CleverLang Discord Bot library for **Discord Gateway v10** and **Discord RE
   - **Fluent `.on*` Callbacks** (`.onReady`, `.onResumed`, `.onMessage`, `.onCommand`, `.onSlash`, `.onInteraction`, `.onGuildCreate`, `.onError`): pass either **named functions** or **inline lambdas** returning pure `BotActions` — zero capability boilerplate inside callbacks and 100% unit-testable via `dispatchHandlersPure` in `clever test`!
   - **Stateful `trait BotHandler`** (Serenity-style): implement only the callbacks you care about (every method has a default empty body) on your own state struct with `&mut this`, `&mut DiscordBot`, and explicit capabilities (`net`, `rng`, `clock`, `out`).
 - **Discord Gateway v10 (`wss://` over TLS 1.3)**: Sans-I/O protocol state machine (`GatewayMachine`) plus live sync & `suspend` async `GatewayClient` over `clever-ws` with jittered heartbeats, latency tracking, zombie detection, `OP_RECONNECT`/`OP_INVALID_SESSION` handling, `OP_RESUME` with `resume_gateway_url`, close-code classification (`4000`..`4014`), and exponential backoff
-- **Discord REST API v10 (`https://` over TLS 1.3 + P-384)**: Vendored pure-CleverLang `tls13_p384` supporting ECDSA P-384 (`secp384r1` / `ecdsa-with-SHA384`) alongside P-256 (`WE6` for `discord.com` & `cdn.discordapp.com`, `WE1`/`WE2` for `gateway.discord.gg`), HTTP/1.1 framing, RFC 9112 chunked transfer decoding, RFC 1952 `gzip` decompression, and binary-safe `multipart/form-data` file uploads
+- **Discord REST API v10 (`https://` over TLS 1.3 + P-384)**: Vendored pure-CleverLang `tls13_p384` supporting ECDSA P-384 (`secp384r1` / `ecdsa-with-SHA384`) alongside P-256 (`WE6` for `discord.com` & `cdn.discordapp.com`, `WE1`/`WE2` for `gateway.discord.gg` — see [`docs/notes/vendored-tls-p384.md`](docs/notes/vendored-tls-p384.md) for rationale), HTTP/1.1 framing, RFC 9112 chunked transfer decoding, RFC 1952 `gzip` decompression, and binary-safe `multipart/form-data` file uploads
 - **Discord Rate Limiting**: Per-route bucket store preserving major parameters (`channels/{id}`, `guilds/{id}`, `webhooks/{id}/{token}`), 50 req/sec global sliding window, and automatic HTTP `429` retry-after backoff
 - **Rich Discord Primitives**: `Embed` / `MessageBuilder` / `SlashCommandDef` builders, `InteractionResponse` helpers (`replyText`, `replyEphemeral`, `replyEmbed`), redacted `BotToken` (`Show`), 64-bit `Snowflake` codec, permission bitfield helpers, and pure Ed25519 webhook interaction signature verification (`verifyDiscordInteractionSignature`)
 
@@ -154,9 +154,10 @@ clever test src/laws.clvr --n 100
 | `src/anchors.clvr` | Embedded DER trust anchors for Google Trust Services `WE1` (P-256), `WE2` (P-256), and `WE6` (P-384) |
 | `src/rest.clvr` | Pure-CleverLang HTTP/1.1 + TLS 1.3 (`tls13_p384`) REST v10 client (sync & `suspend` async), chunked/gzip decoding, `multipart/form-data`, automatic 429 retries, and Ed25519 webhook signature verification |
 | `src/gateway.clvr` | Sans-I/O `GatewayMachine` protocol state machine and live `GatewayClient` (sync & `suspend` async) over `clever-ws` |
-| `src/bot.clvr` | `parsePrefixedCommand`, `BotView`, `BotAction`/`BotActions`, `trait BotHandler`, fluent `BotBuilder` (`.onReady`/`.onCommand`/`.onSlash`/etc. + `.run`/`.runWith`), and high-level `DiscordBot` |
-| `src/laws.clvr` | Property-based and deterministic protocol & handler verification laws (`clever test`) |
+| `src/bot.clvr` | `parsePrefixedCommand`, `BotView`, `BotAction`/`BotActions`, `trait BotHandler`, fluent `BotBuilder` (`.onReady`/`.onCommand`/`.onSlash`/etc. + `.run`/`.runWith`/`.runAsync`), and high-level `DiscordBot` |
+| `src/laws.clvr` | 60 custom property-based and deterministic protocol & handler laws (`285` total with prelude/std: `243` ok, `0` failed via `clever test`) |
 | `vendor/tls13_p384/` | Vendored pure-CleverLang TLS 1.3 engine extended with ECDSA P-384 (`secp384r1` + SHA-384) for Discord's `WE6` CA |
+| `docs/notes/vendored-tls-p384.md` | Engineering note explaining why `tls13_p384` is vendored, Discord's live CA chains, and the upstream removal plan |
 | `examples/` | Runnable `ping_bot.clvr`, `slash_bot.clvr`, `mock_gateway_test.clvr`, and `live_discord_probe.clvr` |
 
 ## License
