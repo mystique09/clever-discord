@@ -1,0 +1,17 @@
+package clever_discord
+
+// Pure CleverLang Discord Bot library (Gateway v10 + REST API v10).
+// Zero `unsafe`, zero `extern` across all package sources and examples.
+//
+// All modules in `src/` belong to the root `clever_discord` package:
+// - clever_discord.clvr: Package overview and version constant
+// - types.clvr:          Snowflakes, BotToken redaction, intents, permissions, models, builders
+// - json_codec.clvr:     Pure Gateway v10 and REST v10 JSON encoders and decoders
+// - ratelimit.clvr:      Per-route bucket rate limiter, major params, 50 req/s global window
+// - anchors.clvr:        Verified Google Trust Services WE1/WE2 (P-256) and WE6 (P-384) DER anchors
+// - rest.clvr:           HTTP/1.1 + TLS 1.3 (P-384) REST v10 client, gzip, multipart, Ed25519 verify
+// - gateway.clvr:        Sans-I/O Gateway v10 state machine + live sync/async GatewayClient over clever_ws
+// - bot.clvr:            Fluent BotBuilder (`discordBot`), DiscordBot high-level API, command parser
+// - laws.clvr:           Property-based and deterministic protocol verification laws
+
+const CLEVER_DISCORD_VERSION: String = "0.1.0"
