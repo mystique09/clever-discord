@@ -1,0 +1,770 @@
+package clever_discord
+
+import std.strings.parseU64
+
+// Core Discord API v10 and Gateway v10 protocol types, constants, and pure helpers.
+// Zero `unsafe`, zero `extern`.
+
+// ---- Snowflakes (64-bit Discord IDs) ------------------------------------------------------
+
+// Discord epoch: 2015-01-01T00:00:00.000Z in Unix milliseconds.
+const DISCORD_EPOCH_MS: U64 = 1420070400000u64
+
+@derive(Eq, Show)
+data Snowflake(val id: U64)
+
+// Construct a Snowflake from a raw 64-bit unsigned integer.
+fun snowflake(id: U64): Snowflake = Snowflake(id)
+
+// The zero (unset/absent) Snowflake.
+fun snowflakeZero(): Snowflake = Snowflake(0u64)
+
+// Parse a base-10 ASCII Snowflake string (e.g. `"175928847299117063"`).
+// Rejects empty strings, signs, whitespace, non-digits, and values overflowing U64.
+fun parseSnowflake(s: &String): Result<Snowflake, String> {
+  val b = s.utf8
+  if (b.len == 0u64) {
+    return Err("empty snowflake")
+  }
+  for (i in 0u64 until b.len) {
+    val c = b[i]
+    if (c < 48u8 || c > 57u8) {
+      return Err("invalid snowflake character")
+    }
+  }
+  val r = parseU64(s, 10u32)
+  when (r) {
+    is Ok -> Ok(Snowflake(r.value))
+    is Err -> Err("snowflake out of U64 range")
+  }
+}
+
+// Decimal string representation of the Snowflake ID.
+fun Snowflake.toString(&this): String = "${this.id}"
+
+// Unix timestamp in milliseconds extracted from the top 42 bits.
+fun Snowflake.timestampMs(&this): U64 = (this.id >> 22) + DISCORD_EPOCH_MS
+
+// Internal Discord worker ID (5 bits: bits 21..17).
+fun Snowflake.workerId(&this): U8 = ((this.id >> 17) & 0x1Fu64).truncU8()
+
+// Internal Discord process ID (5 bits: bits 16..12).
+fun Snowflake.processId(&this): U8 = ((this.id >> 12) & 0x1Fu64).truncU8()
+
+// Per-process increment counter (12 bits: bits 11..0).
+fun Snowflake.increment(&this): U16 = (this.id & 0xFFFu64).truncU16()
+
+// True when this Snowflake is the zero sentinel (`0`).
+fun Snowflake.isZero(&this): Bool = this.id == 0u64
+
+// Construct a Snowflake from its timestamp (Unix ms), worker ID, process ID, and increment.
+// Clamps timestamps below DISCORD_EPOCH_MS to 0 and masks fields to their bit widths.
+fun makeSnowflake(timestampMs: U64, workerId: U8, processId: U8, increment: U16): Snowflake {
+  val relMs = if (timestampMs >= DISCORD_EPOCH_MS) { timestampMs - DISCORD_EPOCH_MS } else { 0u64 }
+  val tsBits = (relMs & 0x3FF_FFFF_FFFFu64) << 22
+  val workerBits = (workerId.toU64() & 0x1Fu64) << 17
+  val procBits = (processId.toU64() & 0x1Fu64) << 12
+  val incBits = increment.toU64() & 0xFFFu64
+  Snowflake(tsBits | workerBits | procBits | incBits)
+}
+
+// ---- Token Security -----------------------------------------------------------------------
+
+// Discord bot token wrapper. Intentionally omits raw token from `Show` / `tokenRedact()`.
+@derive(Eq)
+data BotToken(val raw: String)
+
+fun botToken(s: &String): BotToken = BotToken(s.share())
+
+// Authorization header value for Discord REST v10 (`"Bot <token>"`).
+fun BotToken.authHeader(&this): String = "Bot ${this.raw}"
+
+// True when the token is empty.
+fun BotToken.isEmpty(&this): Bool = this.raw.len == 0u64
+
+// Safe redacted placeholder for logging and diagnostics.
+fun BotToken.tokenRedact(&this): String = "Bot [REDACTED]"
+
+impl Show for BotToken {
+  fun show(&this, out: &mut Buf<U8>) {
+    out.append(b"Bot [REDACTED]")
+  }
+}
+
+// ---- Gateway Intents (U64 bitmask) --------------------------------------------------------
+
+const INTENT_GUILDS: U64 = 1u64 << 0
+const INTENT_GUILD_MEMBERS: U64 = 1u64 << 1
+const INTENT_GUILD_MODERATION: U64 = 1u64 << 2
+const INTENT_GUILD_EXPRESSIONS: U64 = 1u64 << 3
+const INTENT_GUILD_INTEGRATIONS: U64 = 1u64 << 4
+const INTENT_GUILD_WEBHOOKS: U64 = 1u64 << 5
+const INTENT_GUILD_INVITES: U64 = 1u64 << 6
+const INTENT_GUILD_VOICE_STATES: U64 = 1u64 << 7
+const INTENT_GUILD_PRESENCES: U64 = 1u64 << 8
+const INTENT_GUILD_MESSAGES: U64 = 1u64 << 9
+const INTENT_GUILD_MESSAGE_REACTIONS: U64 = 1u64 << 10
+const INTENT_GUILD_MESSAGE_TYPING: U64 = 1u64 << 11
+const INTENT_DIRECT_MESSAGES: U64 = 1u64 << 12
+const INTENT_DIRECT_MESSAGE_REACTIONS: U64 = 1u64 << 13
+const INTENT_DIRECT_MESSAGE_TYPING: U64 = 1u64 << 14
+const INTENT_MESSAGE_CONTENT: U64 = 1u64 << 15
+const INTENT_GUILD_SCHEDULED_EVENTS: U64 = 1u64 << 16
+const INTENT_AUTO_MODERATION_CONFIGURATION: U64 = 1u64 << 20
+const INTENT_AUTO_MODERATION_EXECUTION: U64 = 1u64 << 21
+const INTENT_GUILD_MESSAGE_POLLS: U64 = 1u64 << 24
+const INTENT_DIRECT_MESSAGE_POLLS: U64 = 1u64 << 25
+
+const INTENT_DEFAULT_BOT: U64 =
+  INTENT_GUILDS | INTENT_GUILD_MESSAGES | INTENT_DIRECT_MESSAGES | INTENT_MESSAGE_CONTENT
+
+const INTENT_NON_PRIVILEGED: U64 =
+  INTENT_GUILDS | INTENT_GUILD_MESSAGES | INTENT_GUILD_MESSAGE_REACTIONS | INTENT_DIRECT_MESSAGES
+
+// True when all bits in `flag` are set in `mask`.
+fun hasIntent(mask: U64, flag: U64): Bool = (mask & flag) == flag
+
+// ---- Permissions (U64 bitfield) -----------------------------------------------------------
+
+const PERM_CREATE_INSTANT_INVITE: U64 = 1u64 << 0
+const PERM_KICK_MEMBERS: U64 = 1u64 << 1
+const PERM_BAN_MEMBERS: U64 = 1u64 << 2
+const PERM_ADMINISTRATOR: U64 = 1u64 << 3
+const PERM_MANAGE_CHANNELS: U64 = 1u64 << 4
+const PERM_MANAGE_GUILD: U64 = 1u64 << 5
+const PERM_ADD_REACTIONS: U64 = 1u64 << 6
+const PERM_VIEW_AUDIT_LOG: U64 = 1u64 << 7
+const PERM_VIEW_CHANNEL: U64 = 1u64 << 10
+const PERM_SEND_MESSAGES: U64 = 1u64 << 11
+const PERM_SEND_TTS_MESSAGES: U64 = 1u64 << 12
+const PERM_MANAGE_MESSAGES: U64 = 1u64 << 13
+const PERM_EMBED_LINKS: U64 = 1u64 << 14
+const PERM_ATTACH_FILES: U64 = 1u64 << 15
+const PERM_READ_MESSAGE_HISTORY: U64 = 1u64 << 16
+const PERM_MENTION_EVERYONE: U64 = 1u64 << 17
+const PERM_USE_EXTERNAL_EMOJIS: U64 = 1u64 << 18
+const PERM_CONNECT: U64 = 1u64 << 20
+const PERM_SPEAK: U64 = 1u64 << 21
+const PERM_MANAGE_ROLES: U64 = 1u64 << 28
+const PERM_MANAGE_WEBHOOKS: U64 = 1u64 << 29
+const PERM_USE_APPLICATION_COMMANDS: U64 = 1u64 << 31
+const PERM_MANAGE_THREADS: U64 = 1u64 << 34
+const PERM_SEND_MESSAGES_IN_THREADS: U64 = 1u64 << 38
+const PERM_MODERATE_MEMBERS: U64 = 1u64 << 40
+
+// True if `perms` grants `flag` (or has `PERM_ADMINISTRATOR`, which implies all permissions).
+fun permHas(perms: U64, flag: U64): Bool =
+  ((perms & PERM_ADMINISTRATOR) != 0u64) || ((perms & flag) == flag)
+
+// Return `perms` with all bits in `flag` enabled.
+fun permAdd(perms: U64, flag: U64): U64 = perms | flag
+
+// Return `perms` with all bits in `flag` cleared.
+fun permRemove(perms: U64, flag: U64): U64 = perms & ~flag
+
+// ---- Gateway Opcodes & Close Codes --------------------------------------------------------
+
+const OP_DISPATCH: U64 = 0u64
+const OP_HEARTBEAT: U64 = 1u64
+const OP_IDENTIFY: U64 = 2u64
+const OP_PRESENCE_UPDATE: U64 = 3u64
+const OP_VOICE_STATE_UPDATE: U64 = 4u64
+const OP_RESUME: U64 = 6u64
+const OP_RECONNECT: U64 = 7u64
+const OP_REQUEST_GUILD_MEMBERS: U64 = 8u64
+const OP_INVALID_SESSION: U64 = 9u64
+const OP_HELLO: U64 = 10u64
+const OP_HEARTBEAT_ACK: U64 = 11u64
+
+const GW_CLOSE_UNKNOWN_ERROR: U16 = 4000u16
+const GW_CLOSE_UNKNOWN_OPCODE: U16 = 4001u16
+const GW_CLOSE_DECODE_ERROR: U16 = 4002u16
+const GW_CLOSE_NOT_AUTHENTICATED: U16 = 4003u16
+const GW_CLOSE_AUTHENTICATION_FAILED: U16 = 4004u16
+const GW_CLOSE_ALREADY_AUTHENTICATED: U16 = 4005u16
+const GW_CLOSE_INVALID_SEQ: U16 = 4007u16
+const GW_CLOSE_RATE_LIMITED: U16 = 4008u16
+const GW_CLOSE_SESSION_TIMED_OUT: U16 = 4009u16
+const GW_CLOSE_INVALID_SHARD: U16 = 4010u16
+const GW_CLOSE_SHARDING_REQUIRED: U16 = 4011u16
+const GW_CLOSE_INVALID_API_VERSION: U16 = 4012u16
+const GW_CLOSE_INVALID_INTENTS: U16 = 4013u16
+const GW_CLOSE_DISALLOWED_INTENTS: U16 = 4014u16
+
+@derive(Eq, Show)
+enum GatewayCloseAction {
+  Resume,
+  Reidentify,
+  Fatal
+}
+
+// Classify a Discord Gateway WebSocket close code into the recommended reconnect action.
+// Per official Discord Gateway v10 docs:
+// - 4004, 4010..4014 are non-recoverable (Fatal).
+// - 1000, 1001, 4007, 4009 invalidate the session and require a fresh Identify (Reidentify).
+// - 4000..4003, 4005, 4008 and other transient codes can attempt Resume.
+fun classifyGatewayCloseCode(code: U16): GatewayCloseAction {
+  if (code == GW_CLOSE_AUTHENTICATION_FAILED ||
+      code == GW_CLOSE_INVALID_SHARD ||
+      code == GW_CLOSE_SHARDING_REQUIRED ||
+      code == GW_CLOSE_INVALID_API_VERSION ||
+      code == GW_CLOSE_INVALID_INTENTS ||
+      code == GW_CLOSE_DISALLOWED_INTENTS) {
+    return GatewayCloseAction.Fatal
+  }
+  if (code == 1000u16 ||
+      code == 1001u16 ||
+      code == GW_CLOSE_INVALID_SEQ ||
+      code == GW_CLOSE_SESSION_TIMED_OUT) {
+    return GatewayCloseAction.Reidentify
+  }
+  GatewayCloseAction.Resume
+}
+
+// ---- Channel, Interaction & Activity Kind Constants ---------------------------------------
+
+const CHANNEL_GUILD_TEXT: U64 = 0u64
+const CHANNEL_DM: U64 = 1u64
+const CHANNEL_GUILD_VOICE: U64 = 2u64
+const CHANNEL_GROUP_DM: U64 = 3u64
+const CHANNEL_GUILD_CATEGORY: U64 = 4u64
+const CHANNEL_GUILD_ANNOUNCEMENT: U64 = 5u64
+const CHANNEL_PUBLIC_THREAD: U64 = 11u64
+const CHANNEL_PRIVATE_THREAD: U64 = 12u64
+const CHANNEL_GUILD_FORUM: U64 = 15u64
+
+const INTERACTION_PING: U64 = 1u64
+const INTERACTION_APPLICATION_COMMAND: U64 = 2u64
+const INTERACTION_MESSAGE_COMPONENT: U64 = 3u64
+const INTERACTION_AUTOCOMPLETE: U64 = 4u64
+const INTERACTION_MODAL_SUBMIT: U64 = 5u64
+
+const OPT_SUB_COMMAND: U64 = 1u64
+const OPT_SUB_COMMAND_GROUP: U64 = 2u64
+const OPT_STRING: U64 = 3u64
+const OPT_INTEGER: U64 = 4u64
+const OPT_BOOLEAN: U64 = 5u64
+const OPT_USER: U64 = 6u64
+const OPT_CHANNEL: U64 = 7u64
+const OPT_ROLE: U64 = 8u64
+const OPT_MENTIONABLE: U64 = 9u64
+const OPT_NUMBER: U64 = 10u64
+const OPT_ATTACHMENT: U64 = 11u64
+
+const ACTIVITY_PLAYING: U64 = 0u64
+const ACTIVITY_STREAMING: U64 = 1u64
+const ACTIVITY_LISTENING: U64 = 2u64
+const ACTIVITY_WATCHING: U64 = 3u64
+const ACTIVITY_CUSTOM: U64 = 4u64
+const ACTIVITY_COMPETING: U64 = 5u64
+
+// ---- Core Discord Data Models -------------------------------------------------------------
+
+@derive(Eq)
+data User(
+  val id: Snowflake,
+  val username: String,
+  val discriminator: String,
+  val globalName: String,
+  val bot: Bool,
+  val avatar: String
+)
+
+fun emptyUser(): User = User(Snowflake(0u64), "", "", "", false, "")
+
+fun User.displayName(&this): String =
+  if (this.globalName.len > 0u64) { this.globalName.share() } else { this.username.share() }
+
+@derive(Eq)
+data Attachment(
+  val id: Snowflake,
+  val filename: String,
+  val contentType: String,
+  val size: U64,
+  val url: String
+)
+
+@derive(Eq)
+data EmbedField(
+  val name: String,
+  val value: String,
+  val inlineField: Bool
+)
+
+@derive(Eq)
+data EmbedFooter(
+  val text: String,
+  val iconUrl: String
+)
+
+@derive(Eq)
+data EmbedAuthor(
+  val name: String,
+  val url: String,
+  val iconUrl: String
+)
+
+data Embed(
+  val title: String,
+  val description: String,
+  val url: String,
+  val color: U32,
+  val timestamp: String,
+  val footer: EmbedFooter?,
+  val author: EmbedAuthor?,
+  val fields: Buf<EmbedField>
+)
+
+private fun optFooterEq(a: EmbedFooter?, b: EmbedFooter?): Bool {
+  if (a == null) { return b == null }
+  if (b == null) { return false }
+  a == b
+}
+
+private fun optAuthorEq(a: EmbedAuthor?, b: EmbedAuthor?): Bool {
+  if (a == null) { return b == null }
+  if (b == null) { return false }
+  a == b
+}
+
+impl Eq for Embed {
+  fun eq(&this, other: &Embed): Bool =
+    this.title == other.title &&
+    this.description == other.description &&
+    this.url == other.url &&
+    this.color == other.color &&
+    this.timestamp == other.timestamp &&
+    optFooterEq(this.footer.share(), other.footer.share()) &&
+    optAuthorEq(this.author.share(), other.author.share()) &&
+    this.fields == other.fields
+}
+
+// Create an empty Embed builder.
+fun embed(): Embed = Embed("", "", "", 0u32, "", null, null, Buf<EmbedField>())
+
+fun Embed.withTitle(this, title: &String): Embed =
+  Embed(
+    title.share(),
+    this.description.share(),
+    this.url.share(),
+    this.color,
+    this.timestamp.share(),
+    this.footer.share(),
+    this.author.share(),
+    this.fields.share()
+  )
+
+fun Embed.withDescription(this, description: &String): Embed =
+  Embed(
+    this.title.share(),
+    description.share(),
+    this.url.share(),
+    this.color,
+    this.timestamp.share(),
+    this.footer.share(),
+    this.author.share(),
+    this.fields.share()
+  )
+
+fun Embed.withUrl(this, url: &String): Embed =
+  Embed(
+    this.title.share(),
+    this.description.share(),
+    url.share(),
+    this.color,
+    this.timestamp.share(),
+    this.footer.share(),
+    this.author.share(),
+    this.fields.share()
+  )
+
+fun Embed.withColor(this, color: U32): Embed =
+  Embed(
+    this.title.share(),
+    this.description.share(),
+    this.url.share(),
+    color,
+    this.timestamp.share(),
+    this.footer.share(),
+    this.author.share(),
+    this.fields.share()
+  )
+
+fun Embed.withTimestamp(this, timestamp: &String): Embed =
+  Embed(
+    this.title.share(),
+    this.description.share(),
+    this.url.share(),
+    this.color,
+    timestamp.share(),
+    this.footer.share(),
+    this.author.share(),
+    this.fields.share()
+  )
+
+fun Embed.withFooter(this, text: &String, iconUrl: &String): Embed =
+  Embed(
+    this.title.share(),
+    this.description.share(),
+    this.url.share(),
+    this.color,
+    this.timestamp.share(),
+    EmbedFooter(text.share(), iconUrl.share()),
+    this.author.share(),
+    this.fields.share()
+  )
+
+fun Embed.withAuthor(this, name: &String, url: &String, iconUrl: &String): Embed =
+  Embed(
+    this.title.share(),
+    this.description.share(),
+    this.url.share(),
+    this.color,
+    this.timestamp.share(),
+    this.footer.share(),
+    EmbedAuthor(name.share(), url.share(), iconUrl.share()),
+    this.fields.share()
+  )
+
+fun Embed.addField(this, name: &String, value: &String, inlineField: Bool): Embed {
+  var fs = this.fields.share()
+  fs.push(EmbedField(name.share(), value.share(), inlineField))
+  Embed(
+    this.title.share(),
+    this.description.share(),
+    this.url.share(),
+    this.color,
+    this.timestamp.share(),
+    this.footer.share(),
+    this.author.share(),
+    fs
+  )
+}
+
+@derive(Eq)
+data Message(
+  val id: Snowflake,
+  val channelId: Snowflake,
+  val guildId: Snowflake,
+  val author: User,
+  val content: String,
+  val timestamp: String,
+  val tts: Bool,
+  val mentionEveryone: Bool,
+  val embeds: Buf<Embed>,
+  val attachments: Buf<Attachment>,
+  val referencedMessageId: Snowflake
+)
+
+@derive(Eq)
+data CreateMessageParams(
+  val content: String,
+  val tts: Bool,
+  val embeds: Buf<Embed>,
+  val replyToMessageId: Snowflake
+)
+
+// Fluent builder for outgoing channel messages.
+fun messageBuilder(): CreateMessageParams =
+  CreateMessageParams("", false, Buf<Embed>(), Snowflake(0u64))
+
+fun CreateMessageParams.content(this, text: &String): CreateMessageParams =
+  this.copy(content = text.share())
+
+fun CreateMessageParams.tts(this, enabled: Bool): CreateMessageParams =
+  this.copy(tts = enabled)
+
+fun CreateMessageParams.withContent(this, text: &String): CreateMessageParams =
+  this.copy(content = text.share())
+
+fun CreateMessageParams.withTts(this, enabled: Bool): CreateMessageParams =
+  this.copy(tts = enabled)
+
+fun CreateMessageParams.embed(this, e: Embed): CreateMessageParams {
+  var es = this.embeds.share()
+  es.push(e)
+  this.copy(embeds = es)
+}
+
+fun CreateMessageParams.replyTo(this, messageId: Snowflake): CreateMessageParams =
+  this.copy(replyToMessageId = messageId)
+
+// Wrapper builder exposing `.content(...)`, `.tts(...)`, `.embed(...)`, `.replyTo(...)`, `.build()`.
+@derive(Eq)
+data MessageBuilder(val params: CreateMessageParams)
+
+fun newMessageBuilder(): MessageBuilder = MessageBuilder(messageBuilder())
+
+fun MessageBuilder.content(this, text: &String): MessageBuilder =
+  MessageBuilder(this.params.share().withContent(text))
+
+fun MessageBuilder.tts(this, enabled: Bool): MessageBuilder =
+  MessageBuilder(this.params.share().withTts(enabled))
+
+fun MessageBuilder.embed(this, e: Embed): MessageBuilder =
+  MessageBuilder(this.params.share().embed(e))
+
+fun MessageBuilder.replyTo(this, messageId: Snowflake): MessageBuilder =
+  MessageBuilder(this.params.share().replyTo(messageId))
+
+fun MessageBuilder.build(this): CreateMessageParams = this.params.share()
+
+@derive(Eq)
+data Channel(
+  val id: Snowflake,
+  val kind: U64,
+  val guildId: Snowflake,
+  val name: String,
+  val topic: String
+)
+
+@derive(Eq)
+data Guild(
+  val id: Snowflake,
+  val name: String,
+  val icon: String,
+  val ownerId: Snowflake,
+  val memberCount: U64
+)
+
+@derive(Eq)
+data InteractionOption(
+  val name: String,
+  val kind: U64,
+  val stringVal: String,
+  val intVal: I64,
+  val boolVal: Bool
+)
+
+@derive(Eq)
+data Interaction(
+  val id: Snowflake,
+  val applicationId: Snowflake,
+  val kind: U64,
+  val token: String,
+  val guildId: Snowflake,
+  val channelId: Snowflake,
+  val user: User,
+  val commandName: String,
+  val customId: String,
+  val options: Buf<InteractionOption>
+)
+
+// Look up a string-valued slash command option by name (including user/channel/role/attachment IDs).
+fun Interaction.optionStr(&this, name: &String): String? {
+  for (i in 0u64 until this.options.len) {
+    val opt = this.options[i].share()
+    if (opt.name == name) {
+      if (opt.kind == OPT_STRING ||
+          opt.kind == OPT_USER ||
+          opt.kind == OPT_CHANNEL ||
+          opt.kind == OPT_ROLE ||
+          opt.kind == OPT_MENTIONABLE ||
+          opt.kind == OPT_ATTACHMENT) {
+        return opt.stringVal.share()
+      }
+      return null
+    }
+  }
+  null
+}
+
+// Look up an integer slash command option by name.
+fun Interaction.optionInt(&this, name: &String): I64? {
+  for (i in 0u64 until this.options.len) {
+    val opt = this.options[i].share()
+    if (opt.name == name) {
+      if (opt.kind == OPT_INTEGER) {
+        return opt.intVal
+      }
+      return null
+    }
+  }
+  null
+}
+
+// Look up a boolean slash command option by name.
+fun Interaction.optionBool(&this, name: &String): Bool? {
+  for (i in 0u64 until this.options.len) {
+    val opt = this.options[i].share()
+    if (opt.name == name) {
+      if (opt.kind == OPT_BOOLEAN) {
+        return opt.boolVal
+      }
+      return null
+    }
+  }
+  null
+}
+
+// ---- Interaction Responses & Slash Command Definitions ------------------------------------
+
+const INTERACTION_RESP_PONG: U64 = 1u64
+const INTERACTION_RESP_CHANNEL_MESSAGE: U64 = 4u64
+const INTERACTION_RESP_DEFERRED_CHANNEL_MESSAGE: U64 = 5u64
+const INTERACTION_RESP_DEFERRED_UPDATE_MESSAGE: U64 = 6u64
+const INTERACTION_RESP_UPDATE_MESSAGE: U64 = 7u64
+
+@derive(Eq, Show)
+enum InteractionResponseKind {
+  Pong,
+  ChannelMessageWithSource,
+  DeferredChannelMessageWithSource,
+  DeferredUpdateMessage,
+  UpdateMessage
+}
+
+fun InteractionResponseKind.code(&this): U64 = when (this) {
+  is InteractionResponseKind.Pong -> INTERACTION_RESP_PONG
+  is InteractionResponseKind.ChannelMessageWithSource -> INTERACTION_RESP_CHANNEL_MESSAGE
+  is InteractionResponseKind.DeferredChannelMessageWithSource -> INTERACTION_RESP_DEFERRED_CHANNEL_MESSAGE
+  is InteractionResponseKind.DeferredUpdateMessage -> INTERACTION_RESP_DEFERRED_UPDATE_MESSAGE
+  is InteractionResponseKind.UpdateMessage -> INTERACTION_RESP_UPDATE_MESSAGE
+}
+
+@derive(Eq)
+data InteractionResponse(
+  val kind: U64,
+  val content: String,
+  val embeds: Buf<Embed>,
+  val ephemeral: Bool
+)
+
+fun pongResponse(): InteractionResponse =
+  InteractionResponse(INTERACTION_RESP_PONG, "", Buf<Embed>(), false)
+
+fun replyText(text: &String): InteractionResponse =
+  InteractionResponse(INTERACTION_RESP_CHANNEL_MESSAGE, text.share(), Buf<Embed>(), false)
+
+fun replyEphemeral(text: &String): InteractionResponse =
+  InteractionResponse(INTERACTION_RESP_CHANNEL_MESSAGE, text.share(), Buf<Embed>(), true)
+
+fun replyEmbed(e: Embed): InteractionResponse {
+  var es = Buf<Embed>()
+  es.push(e)
+  InteractionResponse(INTERACTION_RESP_CHANNEL_MESSAGE, "", es, false)
+}
+
+fun replyEmbedEphemeral(e: Embed): InteractionResponse {
+  var es = Buf<Embed>()
+  es.push(e)
+  InteractionResponse(INTERACTION_RESP_CHANNEL_MESSAGE, "", es, true)
+}
+
+fun deferReply(ephemeral: Bool): InteractionResponse =
+  InteractionResponse(INTERACTION_RESP_DEFERRED_CHANNEL_MESSAGE, "", Buf<Embed>(), ephemeral)
+
+@derive(Eq)
+data SlashOptionDef(
+  val name: String,
+  val description: String,
+  val kind: U64,
+  val required: Bool
+)
+
+@derive(Eq)
+data SlashCommandDef(
+  val name: String,
+  val description: String,
+  val options: Buf<SlashOptionDef>
+)
+
+fun slashCommand(name: &String, description: &String): SlashCommandDef =
+  SlashCommandDef(name.share(), description.share(), Buf<SlashOptionDef>())
+
+fun SlashCommandDef.option(
+  this,
+  name: &String,
+  description: &String,
+  kind: U64,
+  required: Bool
+): SlashCommandDef {
+  var opts = this.options.share()
+  opts.push(SlashOptionDef(name.share(), description.share(), kind, required))
+  this.copy(options = opts)
+}
+
+fun SlashCommandDef.stringOption(
+  this,
+  name: &String,
+  description: &String,
+  required: Bool
+): SlashCommandDef = this.option(name, description, OPT_STRING, required)
+
+fun SlashCommandDef.intOption(
+  this,
+  name: &String,
+  description: &String,
+  required: Bool
+): SlashCommandDef = this.option(name, description, OPT_INTEGER, required)
+
+fun SlashCommandDef.boolOption(
+  this,
+  name: &String,
+  description: &String,
+  required: Bool
+): SlashCommandDef = this.option(name, description, OPT_BOOLEAN, required)
+
+fun SlashCommandDef.userOption(
+  this,
+  name: &String,
+  description: &String,
+  required: Bool
+): SlashCommandDef = this.option(name, description, OPT_USER, required)
+
+fun SlashCommandDef.channelOption(
+  this,
+  name: &String,
+  description: &String,
+  required: Bool
+): SlashCommandDef = this.option(name, description, OPT_CHANNEL, required)
+
+// ---- Gateway Events, Presence & Envelope --------------------------------------------------
+
+@derive(Eq)
+data ReadyData(
+  val v: U64,
+  val user: User,
+  val sessionId: String,
+  val resumeGatewayUrl: String,
+  val guildCount: U64
+)
+
+@derive(Eq)
+enum GatewayEvent {
+  Ready(val ready: ReadyData),
+  Resumed,
+  MessageCreate(val message: Message),
+  MessageUpdate(val message: Message),
+  MessageDelete(val id: Snowflake, val channelId: Snowflake, val guildId: Snowflake),
+  GuildCreate(val guild: Guild),
+  InteractionCreate(val interaction: Interaction),
+  RawDispatch(val eventName: String, val payloadJson: String)
+}
+
+@derive(Eq)
+data PresenceConfig(
+  val status: String,
+  val activityName: String,
+  val activityType: U64
+)
+
+fun presencePlaying(name: &String): PresenceConfig =
+  PresenceConfig("online", name.share(), ACTIVITY_PLAYING)
+
+fun presenceListening(name: &String): PresenceConfig =
+  PresenceConfig("online", name.share(), ACTIVITY_LISTENING)
+
+fun presenceWatching(name: &String): PresenceConfig =
+  PresenceConfig("online", name.share(), ACTIVITY_WATCHING)
+
+fun presenceCustom(name: &String): PresenceConfig =
+  PresenceConfig("online", name.share(), ACTIVITY_CUSTOM)
+
+@derive(Eq)
+data GatewayEnvelope(
+  val op: U64,
+  val seq: U64?,
+  val eventName: String,
+  val dataJson: String
+)

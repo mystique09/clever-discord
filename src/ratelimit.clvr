@@ -1,0 +1,424 @@
+package clever_discord
+
+import std.collections.{HashMap, hashMapOf}
+import std.math.*
+import std.strings.{parseF64, stringBuilder}
+
+// Pure sans-I/O Discord REST API v10 rate limiter with per-route bucket mapping,
+// major parameter preservation, and 50 req/sec global window enforcement.
+// Zero `unsafe`, zero `extern`.
+
+const DISCORD_GLOBAL_LIMIT: U64 = 50u64
+const DISCORD_GLOBAL_WINDOW_MS: U64 = 1000u64
+
+// Cap parsed retry durations to 1000 days in seconds so ms conversion never overflows U64.
+private const MAX_RETRY_SECS: U64 = 86400000u64
+
+@derive(Eq, Show)
+data RateLimitBucket(
+  val bucketId: String,
+  val limit: U64,
+  val remaining: U64,
+  val resetAtMs: U64
+)
+
+@derive(Eq, Show)
+data RateLimitHeaders(
+  val bucket: String,
+  val limit: U64,
+  val remaining: U64,
+  val resetAfterMs: U64,
+  val isGlobal: Bool,
+  val retryAfterMs: U64
+)
+
+@derive(Eq, Show)
+data RateLimitDecision(
+  val waitMs: U64,
+  val isGlobal: Bool,
+  val bucketId: String
+)
+
+data RateLimitStore(
+  val routeToBucket: HashMap<String, String>,
+  val buckets: HashMap<String, RateLimitBucket>,
+  val globalWindowStartMs: U64,
+  val globalCount: U64,
+  val globalBlockedUntilMs: U64
+)
+
+// Create an empty rate-limit store.
+fun newRateLimitStore(): RateLimitStore =
+  RateLimitStore(
+    hashMapOf<String, String>(),
+    hashMapOf<String, RateLimitBucket>(),
+    0u64,
+    0u64,
+    0u64
+  )
+
+// ---- Pure Helpers -------------------------------------------------------------------------
+
+private fun satAddU64(a: U64, b: U64): U64 {
+  val max = 0xFFFF_FFFF_FFFF_FFFFu64
+  if (b > max - a) { max } else { a + b }
+}
+
+private fun isAllDigits(b: &Bytes, from: U64, to: U64): Bool {
+  if (from >= to || to > b.len) { return false }
+  for (i in from until to) {
+    val c = b[i]
+    if (c < 48u8 || c > 57u8) { return false }
+  }
+  true
+}
+
+private fun bytesEqLit(b: &Bytes, from: U64, to: U64, lit: &Bytes): Bool {
+  if (to <= from || to > b.len) { return false }
+  val n = to - from
+  if (n != lit.len) { return false }
+  for (i in 0u64 until n) {
+    if (b[from + i] != lit[i]) { return false }
+  }
+  true
+}
+
+// Normalize a Discord REST method + path into a canonical rate-limit route key.
+// - Strips query string (`?...`) and fragment (`#...`).
+// - Uppercases HTTP method.
+// - Preserves major parameter segments after `channels`, `guilds`, and `webhooks` (both
+//   `webhooks/{id}` and `webhooks/{id}/{token}`).
+// - Replaces all other purely numeric (Snowflake / minor ID) path segments with `:id`.
+fun normalizeDiscordRoute(method: &String, path: &String): String {
+  var sb = stringBuilder()
+  // Uppercase ASCII method
+  val mb = method.utf8
+  for (i in 0u64 until mb.len) {
+    val c = mb[i]
+    val up = if (c >= 97u8 && c <= 122u8) { c - 32u8 } else { c }
+    sb.addChar(up.toU32())
+  }
+  sb.add(" ")
+
+  // Strip query string and fragment
+  val pb = path.utf8
+  var pathEnd = pb.len
+  for (i in 0u64 until pb.len) {
+    if (pb[i] == 63u8 || pb[i] == 35u8) {
+      pathEnd = i
+      break
+    }
+  }
+
+  // Walk slash-separated segments
+  var segCount = 0u64
+  var majorPreserveLeft = 0u64
+  var i = 0u64
+  while (i < pathEnd) decreases (pathEnd - i) {
+    while (i < pathEnd && pb[i] == 47u8) decreases (pathEnd - i) {
+      i = i + 1u64
+    }
+    if (i >= pathEnd) { break }
+    val segStart = i
+    while (i < pathEnd && pb[i] != 47u8) decreases (pathEnd - i) {
+      i = i + 1u64
+    }
+    val segEnd = i
+    sb.add("/")
+    segCount = segCount + 1u64
+
+    val preserve = majorPreserveLeft > 0u64
+    if (majorPreserveLeft > 0u64) {
+      majorPreserveLeft = majorPreserveLeft - 1u64
+    }
+
+    if (!preserve && isAllDigits(pb, segStart, segEnd)) {
+      sb.add(":id")
+    } else {
+      sb.bytes.append(pb.sub(segStart, segEnd - segStart))
+      if (bytesEqLit(pb, segStart, segEnd, b"channels") ||
+          bytesEqLit(pb, segStart, segEnd, b"guilds")) {
+        majorPreserveLeft = 1u64
+      } else if (bytesEqLit(pb, segStart, segEnd, b"webhooks")) {
+        // Preserve both `{webhook.id}` and `{webhook.token}`.
+        majorPreserveLeft = 2u64
+      }
+    }
+  }
+
+  if (segCount == 0u64) {
+    sb.add("/")
+  }
+  sb.build()
+}
+
+// Parse a decimal seconds string (e.g. `"1.25"`, `"2"`, `"0.0001"`) into milliseconds
+// using ceiling rounding so callers never under-wait a Discord rate-limit window.
+// Returns `0u64` on empty, negative, or unparseable input.
+fun parseSecondsToMs(s: &String): U64 {
+  val b = s.utf8
+  var lo = 0u64
+  var hi = b.len
+  while (lo < hi && (b[lo] == 32u8 || b[lo] == 9u8 || b[lo] == 13u8 || b[lo] == 10u8)) decreases (hi - lo) {
+    lo = lo + 1u64
+  }
+  while (hi > lo && (b[hi - 1u64] == 32u8 || b[hi - 1u64] == 9u8 || b[hi - 1u64] == 13u8 || b[hi - 1u64] == 10u8)) decreases (hi - lo) {
+    hi = hi - 1u64
+  }
+  if (lo >= hi) { return 0u64 }
+  if (b[lo] == 45u8) { return 0u64 }
+  if (b[lo] == 43u8) { lo = lo + 1u64 }
+  if (lo >= hi) { return 0u64 }
+
+  // Check for scientific notation (`e` or `E`) -> delegate to F64 parser + ceil.
+  var hasExp = false
+  for (k in lo until hi) {
+    if (b[k] == 101u8 || b[k] == 69u8) {
+      hasExp = true
+      break
+    }
+  }
+  if (hasExp) {
+    var trimmed = Bytes.withCapacity(hi - lo)
+    trimmed.append(b.sub(lo, hi - lo))
+    val trimmedStr = String.fromUtf8(trimmed) ?: return 0u64
+    val parsed = parseF64(trimmedStr)
+    return when (parsed) {
+      is Ok -> {
+        val f = parsed.value
+        if (f <= 0.0f64) {
+          0u64
+        } else if (f >= MAX_RETRY_SECS.toF64()) {
+          MAX_RETRY_SECS * 1000u64
+        } else {
+          val msF = (f * 1000.0f64).ceil()
+          if (msF >= 0.0f64 && msF < 18446744073709551616.0f64) {
+            msF.truncU64()
+          } else {
+            MAX_RETRY_SECS * 1000u64
+          }
+        }
+      }
+      is Err -> 0u64
+    }
+  }
+
+  var secs = 0u64
+  var fracMs = 0u64
+  var fracDigits = 0u64
+  var hasRemainder = false
+  var seenDigit = false
+  var inFrac = false
+
+  for (i in lo until hi) {
+    val c = b[i]
+    if (c >= 48u8 && c <= 57u8) {
+      seenDigit = true
+      val d = (c - 48u8).toU64()
+      if (!inFrac) {
+        if (secs < MAX_RETRY_SECS) {
+          val next = secs * 10u64 + d
+          secs = if (next > MAX_RETRY_SECS) { MAX_RETRY_SECS } else { next }
+        }
+      } else {
+        if (fracDigits == 0u64) {
+          fracMs = fracMs + d * 100u64
+        } else if (fracDigits == 1u64) {
+          fracMs = fracMs + d * 10u64
+        } else if (fracDigits == 2u64) {
+          fracMs = fracMs + d
+        } else if (d > 0u64) {
+          hasRemainder = true
+        }
+        fracDigits = fracDigits + 1u64
+      }
+    } else if (c == 46u8 && !inFrac) {
+      inFrac = true
+    } else {
+      return 0u64
+    }
+  }
+
+  if (!seenDigit) { return 0u64 }
+  var ms = satAddU64(secs * 1000u64, fracMs)
+  if (hasRemainder) {
+    ms = satAddU64(ms, 1u64)
+  }
+  ms
+}
+
+// ---- RateLimitStore Operations ------------------------------------------------------------
+
+private fun storeWithGlobal(
+  s: &RateLimitStore,
+  winStart: U64,
+  count: U64,
+  blockedUntil: U64
+): RateLimitStore =
+  RateLimitStore(
+    s.routeToBucket.share(),
+    s.buckets.share(),
+    winStart,
+    count,
+    blockedUntil
+  )
+
+// Compute how long (in ms) the caller must wait before sending a request on `routeKey` at `nowMs`.
+fun RateLimitStore.checkWaitMs(&mut this, routeKey: &String, nowMs: U64): RateLimitDecision {
+  // 1. Check explicit global block (e.g. from global 429).
+  var globalWait = if (this.globalBlockedUntilMs > nowMs) {
+    this.globalBlockedUntilMs - nowMs
+  } else {
+    0u64
+  }
+
+  // 2. Check rolling 1-second global request budget (50 req/s).
+  if (this.globalCount > 0u64) {
+    if (nowMs < this.globalWindowStartMs ||
+        nowMs - this.globalWindowStartMs >= DISCORD_GLOBAL_WINDOW_MS) {
+      this = storeWithGlobal(this, nowMs, 0u64, this.globalBlockedUntilMs)
+    } else if (this.globalCount >= DISCORD_GLOBAL_LIMIT) {
+      val winWait = DISCORD_GLOBAL_WINDOW_MS - (nowMs - this.globalWindowStartMs)
+      if (winWait > globalWait) {
+        globalWait = winWait
+      }
+    }
+  }
+
+  // 3. Check per-route / per-bucket remaining budget.
+  var bucketWait = 0u64
+  var bucketIdStr = ""
+  val mapped = this.routeToBucket.get(routeKey)
+  if (mapped != null) {
+    bucketIdStr = mapped.share()
+    val b = this.buckets.get(mapped)
+    if (b != null) {
+      if (b.remaining == 0u64 && b.resetAtMs > nowMs) {
+        bucketWait = b.resetAtMs - nowMs
+      }
+    }
+  }
+
+  if (globalWait > 0u64 && globalWait >= bucketWait) {
+    return RateLimitDecision(globalWait, true, bucketIdStr)
+  }
+  if (bucketWait > 0u64) {
+    return RateLimitDecision(bucketWait, false, bucketIdStr)
+  }
+  RateLimitDecision(0u64, false, bucketIdStr)
+}
+
+// Record that a request is being sent on `routeKey` at `nowMs`.
+// Advances the global counter and optimistically decrements any known active bucket.
+fun RateLimitStore.recordRequest(&mut this, routeKey: &String, nowMs: U64) {
+  if (this.globalCount == 0u64 ||
+      nowMs < this.globalWindowStartMs ||
+      nowMs - this.globalWindowStartMs >= DISCORD_GLOBAL_WINDOW_MS) {
+    this = storeWithGlobal(this, nowMs, 1u64, this.globalBlockedUntilMs)
+  } else {
+    this = storeWithGlobal(
+      this,
+      this.globalWindowStartMs,
+      satAddU64(this.globalCount, 1u64),
+      this.globalBlockedUntilMs
+    )
+  }
+
+  val mapped = this.routeToBucket.get(routeKey)
+  if (mapped != null) {
+    val b = this.buckets.get(mapped)
+    if (b != null) {
+      if (nowMs >= b.resetAtMs) {
+        val nextRem = if (b.limit > 0u64) { b.limit - 1u64 } else { 0u64 }
+        this.buckets.set(
+          mapped.share(),
+          RateLimitBucket(b.bucketId.share(), b.limit, nextRem, b.resetAtMs)
+        )
+      } else if (b.remaining > 0u64) {
+        this.buckets.set(
+          mapped.share(),
+          RateLimitBucket(b.bucketId.share(), b.limit, b.remaining - 1u64, b.resetAtMs)
+        )
+      }
+    }
+  }
+}
+
+// Update bucket and global state from Discord `X-RateLimit-*` response headers at `nowMs`.
+fun RateLimitStore.updateFromHeaders(
+  &mut this,
+  routeKey: &String,
+  headers: &RateLimitHeaders,
+  nowMs: U64
+) {
+  if (headers.isGlobal && headers.retryAfterMs > 0u64) {
+    val blockedUntil = satAddU64(nowMs, headers.retryAfterMs)
+    if (blockedUntil > this.globalBlockedUntilMs) {
+      this = storeWithGlobal(this, this.globalWindowStartMs, this.globalCount, blockedUntil)
+    }
+  }
+
+  val hasBucketHeader = headers.bucket.len > 0u64
+  val hasLimitInfo = headers.limit > 0u64 || headers.resetAfterMs > 0u64 ||
+    (!headers.isGlobal && headers.retryAfterMs > 0u64)
+  if (!hasBucketHeader && !hasLimitInfo) {
+    return
+  }
+
+  val bucketId = if (hasBucketHeader) {
+    headers.bucket.share()
+  } else {
+    val existing = this.routeToBucket.get(routeKey)
+    if (existing != null) { existing.share() } else { routeKey.share() }
+  }
+
+  this.routeToBucket.set(routeKey.share(), bucketId.share())
+
+  val waitAfter = if (headers.resetAfterMs > 0u64) {
+    headers.resetAfterMs
+  } else if (!headers.isGlobal && headers.retryAfterMs > 0u64) {
+    headers.retryAfterMs
+  } else {
+    0u64
+  }
+  val resetAt = satAddU64(nowMs, waitAfter)
+  this.buckets.set(
+    bucketId.share(),
+    RateLimitBucket(bucketId.share(), headers.limit, headers.remaining, resetAt)
+  )
+}
+
+// Record a Discord HTTP 429 Too Many Requests response for `routeKey` at `nowMs`.
+fun RateLimitStore.record429(
+  &mut this,
+  routeKey: &String,
+  retryAfterMs: U64,
+  isGlobal: Bool,
+  nowMs: U64
+) {
+  val blockedUntil = satAddU64(nowMs, retryAfterMs)
+  if (isGlobal) {
+    if (blockedUntil > this.globalBlockedUntilMs) {
+      this = storeWithGlobal(this, this.globalWindowStartMs, this.globalCount, blockedUntil)
+    }
+    return
+  }
+
+  val existingId = this.routeToBucket.get(routeKey)
+  val bucketId = if (existingId != null) { existingId.share() } else { routeKey.share() }
+  this.routeToBucket.set(routeKey.share(), bucketId.share())
+
+  val existingBucket = this.buckets.get(bucketId)
+  var limit = 1u64
+  var resetAt = blockedUntil
+  if (existingBucket != null) {
+    limit = existingBucket.limit
+    if (existingBucket.resetAtMs > resetAt) {
+      resetAt = existingBucket.resetAtMs
+    }
+  }
+  this.buckets.set(
+    bucketId.share(),
+    RateLimitBucket(bucketId.share(), limit, 0u64, resetAt)
+  )
+}

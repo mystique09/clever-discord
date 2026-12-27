@@ -1,0 +1,772 @@
+package clever_discord
+
+import std.json.{
+  JsonKind,
+  JsonValue,
+  jsonArray,
+  jsonBool,
+  jsonNull,
+  jsonNum,
+  jsonObject,
+  jsonStr,
+  parseJson
+}
+
+// Pure Discord API v10 and Gateway v10 JSON encoders and decoders.
+// Zero `unsafe`, zero `extern`.
+
+// ---- Safe JSON Extraction Helpers ---------------------------------------------------------
+
+private fun safeF64ToU64(f: F64): U64? {
+  if (f >= 0.0f64 && f < 18446744073709551616.0f64) {
+    return f.truncU64()
+  }
+  null
+}
+
+private fun safeF64ToI64(f: F64): I64? {
+  if (f >= -9223372036854775808.0f64 && f < 9223372036854775808.0f64) {
+    return f.truncI64()
+  }
+  null
+}
+
+fun jsonGetStr(v: &JsonValue, key: &String): String? {
+  val f = v.get(key) ?: return null
+  f.asStr()
+}
+
+fun jsonGetU64(v: &JsonValue, key: &String): U64? {
+  val f = v.get(key) ?: return null
+  val n = f.asF64() ?: return null
+  safeF64ToU64(n)
+}
+
+fun jsonGetI64(v: &JsonValue, key: &String): I64? {
+  val f = v.get(key) ?: return null
+  val n = f.asF64() ?: return null
+  safeF64ToI64(n)
+}
+
+fun jsonGetBool(v: &JsonValue, key: &String): Bool? {
+  val f = v.get(key) ?: return null
+  f.asBool()
+}
+
+fun jsonGetSnowflake(v: &JsonValue, key: &String): Snowflake? {
+  val f = v.get(key) ?: return null
+  val s = f.asStr()
+  if (s != null) {
+    val parsed = parseSnowflake(s)
+    return when (parsed) {
+      is Ok -> parsed.value
+      is Err -> null
+    }
+  }
+  val n = f.asF64()
+  if (n != null) {
+    val u = safeF64ToU64(n) ?: return null
+    return Snowflake(u)
+  }
+  null
+}
+
+// ---- Presence JSON Helper -----------------------------------------------------------------
+
+private fun encodePresenceObj(presence: &PresenceConfig): JsonValue {
+  val status = if (presence.status.len > 0u64) { presence.status.share() } else { "online" }
+  var activities = jsonArray()
+  if (presence.activityName.len > 0u64) {
+    var act = jsonObject()
+      .with("name", jsonStr(presence.activityName.share()))
+      .with("type", jsonNum(presence.activityType.toF64()))
+    if (presence.activityType == ACTIVITY_CUSTOM) {
+      act = act.with("state", jsonStr(presence.activityName.share()))
+    }
+    activities = activities.plus(act)
+  }
+  jsonObject()
+    .with("since", jsonNull())
+    .with("activities", activities)
+    .with("status", jsonStr(status))
+    .with("afk", jsonBool(false))
+}
+
+// ---- Gateway Encoders ---------------------------------------------------------------------
+
+// Encode Gateway OP 1 Heartbeat: `{"op":1,"d":null}` or `{"op":1,"d":42}`.
+fun encodeHeartbeatJson(seq: U64?): String {
+  val dVal = if (seq != null) { jsonNum(seq.toF64()) } else { jsonNull() }
+  jsonObject()
+    .with("op", jsonNum(OP_HEARTBEAT.toF64()))
+    .with("d", dVal)
+    .stringify()
+}
+
+// Encode Gateway OP 2 Identify payload.
+fun encodeIdentifyJson(
+  token: &String,
+  intents: U64,
+  osName: &String,
+  libName: &String,
+  presence: &PresenceConfig?
+): String {
+  val props = jsonObject()
+    .with("os", jsonStr(osName.share()))
+    .with("browser", jsonStr(libName.share()))
+    .with("device", jsonStr(libName.share()))
+  var dObj = jsonObject()
+    .with("token", jsonStr(token.share()))
+    .with("intents", jsonNum(intents.toF64()))
+    .with("properties", props)
+  val pres = presence.share()
+  if (pres != null) {
+    dObj = dObj.with("presence", encodePresenceObj(pres))
+  }
+  jsonObject()
+    .with("op", jsonNum(OP_IDENTIFY.toF64()))
+    .with("d", dObj)
+    .stringify()
+}
+
+// Encode Gateway OP 6 Resume payload.
+fun encodeResumeJson(token: &String, sessionId: &String, seq: U64): String {
+  val dObj = jsonObject()
+    .with("token", jsonStr(token.share()))
+    .with("session_id", jsonStr(sessionId.share()))
+    .with("seq", jsonNum(seq.toF64()))
+  jsonObject()
+    .with("op", jsonNum(OP_RESUME.toF64()))
+    .with("d", dObj)
+    .stringify()
+}
+
+// Encode Gateway OP 3 Presence Update payload.
+fun encodePresenceUpdateJson(presence: &PresenceConfig): String =
+  jsonObject()
+    .with("op", jsonNum(OP_PRESENCE_UPDATE.toF64()))
+    .with("d", encodePresenceObj(presence))
+    .stringify()
+
+// ---- Gateway Decoders ---------------------------------------------------------------------
+
+// Parse a raw Gateway JSON frame into a `GatewayEnvelope`.
+fun decodeGatewayEnvelope(raw: &String): Result<GatewayEnvelope, String> {
+  val parsed = parseJson(raw)
+  val root = when (parsed) {
+    is Ok -> parsed.value.share()
+    is Err -> return Err("invalid gateway json at byte ${parsed.error.at}")
+  }
+  if (root.kind() != JsonKind.Obj) {
+    return Err("gateway payload must be a JSON object")
+  }
+  val op = jsonGetU64(root, "op") ?: return Err("missing or invalid 'op' field")
+  val seq = jsonGetU64(root, "s")
+  val eventName = jsonGetStr(root, "t") ?: ""
+  val dNode = root.get("d")
+  val dataJson = if (dNode != null) { dNode.stringify() } else { "null" }
+  Ok(GatewayEnvelope(op, seq, eventName, dataJson))
+}
+
+// Parse `heartbeat_interval` (ms) from a Gateway OP 10 Hello `d` payload.
+fun decodeHelloIntervalMs(dataJson: &String): Result<U64, String> {
+  val parsed = parseJson(dataJson)
+  val root = when (parsed) {
+    is Ok -> parsed.value.share()
+    is Err -> return Err("invalid hello json at byte ${parsed.error.at}")
+  }
+  if (root.kind() != JsonKind.Obj) {
+    return Err("hello data must be a JSON object")
+  }
+  val ms = jsonGetU64(root, "heartbeat_interval") ?: return Err("missing 'heartbeat_interval'")
+  if (ms == 0u64) {
+    return Err("heartbeat_interval must be > 0")
+  }
+  Ok(ms)
+}
+
+// Parse boolean resumability flag from a Gateway OP 9 Invalid Session `d` payload.
+fun decodeInvalidSessionResumable(dataJson: &String): Bool {
+  val parsed = parseJson(dataJson)
+  when (parsed) {
+    is Ok -> parsed.value.asBool() ?: false
+    is Err -> false
+  }
+}
+
+// Decode a Discord User object from a `JsonValue`.
+fun decodeUser(v: &JsonValue): User =
+  User(
+    jsonGetSnowflake(v, "id") ?: Snowflake(0u64),
+    jsonGetStr(v, "username") ?: "",
+    jsonGetStr(v, "discriminator") ?: "",
+    jsonGetStr(v, "global_name") ?: "",
+    jsonGetBool(v, "bot") ?: false,
+    jsonGetStr(v, "avatar") ?: ""
+  )
+
+// Decode a Gateway READY dispatch `d` payload.
+fun decodeReadyData(dataJson: &String): Result<ReadyData, String> {
+  val parsed = parseJson(dataJson)
+  val root = when (parsed) {
+    is Ok -> parsed.value.share()
+    is Err -> return Err("invalid ready json at byte ${parsed.error.at}")
+  }
+  if (root.kind() != JsonKind.Obj) {
+    return Err("ready payload must be a JSON object")
+  }
+  val v = jsonGetU64(root, "v") ?: 0u64
+  val userVal = root.get("user") ?: return Err("missing 'user' in READY payload")
+  if (userVal.kind() != JsonKind.Obj) {
+    return Err("'user' in READY payload is not an object")
+  }
+  val user = decodeUser(userVal)
+  val sessionId = jsonGetStr(root, "session_id") ?: return Err("missing 'session_id' in READY payload")
+  val resumeUrl = jsonGetStr(root, "resume_gateway_url") ?: ""
+  val guildsVal = root.get("guilds")
+  val guildCount = if (guildsVal != null && guildsVal.kind() == JsonKind.Arr) {
+    guildsVal.size()
+  } else {
+    0u64
+  }
+  Ok(ReadyData(v, user, sessionId, resumeUrl, guildCount))
+}
+
+// Decode a Discord Embed object from a `JsonValue`.
+fun decodeEmbed(v: &JsonValue): Embed {
+  val title = jsonGetStr(v, "title") ?: ""
+  val description = jsonGetStr(v, "description") ?: ""
+  val url = jsonGetStr(v, "url") ?: ""
+  val color = (jsonGetU64(v, "color") ?: 0u64).truncU32()
+  val timestamp = jsonGetStr(v, "timestamp") ?: ""
+
+  val fNode = v.get("footer")
+  val footer: EmbedFooter? = if (fNode != null && fNode.kind() == JsonKind.Obj) {
+    EmbedFooter(jsonGetStr(fNode, "text") ?: "", jsonGetStr(fNode, "icon_url") ?: "")
+  } else {
+    null
+  }
+
+  val aNode = v.get("author")
+  val author: EmbedAuthor? = if (aNode != null && aNode.kind() == JsonKind.Obj) {
+    EmbedAuthor(
+      jsonGetStr(aNode, "name") ?: "",
+      jsonGetStr(aNode, "url") ?: "",
+      jsonGetStr(aNode, "icon_url") ?: ""
+    )
+  } else {
+    null
+  }
+
+  var fields = Buf<EmbedField>()
+  val fsNode = v.get("fields")
+  if (fsNode != null && fsNode.kind() == JsonKind.Arr) {
+    val n = fsNode.size()
+    if (n > 0u64) {
+      var p = fsNode.firstOf(fsNode.node())
+      for (i in 0u64 until n) {
+        val item = fsNode.valueOf(p)
+        if (item.kind() == JsonKind.Obj) {
+          fields.push(
+            EmbedField(
+              jsonGetStr(item, "name") ?: "",
+              jsonGetStr(item, "value") ?: "",
+              jsonGetBool(item, "inline") ?: false
+            )
+          )
+        }
+        if (i + 1u64 < n) { p = fsNode.nextOf(p) }
+      }
+    }
+  }
+
+  Embed(title, description, url, color, timestamp, footer, author, fields)
+}
+
+// Decode a Discord Attachment object from a `JsonValue`.
+fun decodeAttachment(v: &JsonValue): Attachment =
+  Attachment(
+    jsonGetSnowflake(v, "id") ?: Snowflake(0u64),
+    jsonGetStr(v, "filename") ?: "",
+    jsonGetStr(v, "content_type") ?: "",
+    jsonGetU64(v, "size") ?: 0u64,
+    jsonGetStr(v, "url") ?: ""
+  )
+
+// Decode a Discord Message object from a `JsonValue`.
+fun decodeMessage(v: &JsonValue): Result<Message, String> {
+  if (v.kind() != JsonKind.Obj) {
+    return Err("message must be a JSON object")
+  }
+  val id = jsonGetSnowflake(v, "id") ?: return Err("missing message 'id'")
+  val channelId = jsonGetSnowflake(v, "channel_id") ?: return Err("missing message 'channel_id'")
+  val guildId = jsonGetSnowflake(v, "guild_id") ?: Snowflake(0u64)
+  val authorNode = v.get("author")
+  val author = if (authorNode != null && authorNode.kind() == JsonKind.Obj) {
+    decodeUser(authorNode)
+  } else {
+    emptyUser()
+  }
+  val content = jsonGetStr(v, "content") ?: ""
+  val timestamp = jsonGetStr(v, "timestamp") ?: ""
+  val tts = jsonGetBool(v, "tts") ?: false
+  val mentionEveryone = jsonGetBool(v, "mention_everyone") ?: false
+
+  var embeds = Buf<Embed>()
+  val embedsNode = v.get("embeds")
+  if (embedsNode != null && embedsNode.kind() == JsonKind.Arr) {
+    val n = embedsNode.size()
+    if (n > 0u64) {
+      var p = embedsNode.firstOf(embedsNode.node())
+      for (i in 0u64 until n) {
+        val item = embedsNode.valueOf(p)
+        if (item.kind() == JsonKind.Obj) {
+          embeds.push(decodeEmbed(item))
+        }
+        if (i + 1u64 < n) { p = embedsNode.nextOf(p) }
+      }
+    }
+  }
+
+  var attachments = Buf<Attachment>()
+  val attNode = v.get("attachments")
+  if (attNode != null && attNode.kind() == JsonKind.Arr) {
+    val n = attNode.size()
+    if (n > 0u64) {
+      var p = attNode.firstOf(attNode.node())
+      for (i in 0u64 until n) {
+        val item = attNode.valueOf(p)
+        if (item.kind() == JsonKind.Obj) {
+          attachments.push(decodeAttachment(item))
+        }
+        if (i + 1u64 < n) { p = attNode.nextOf(p) }
+      }
+    }
+  }
+
+  var refId = Snowflake(0u64)
+  val mrNode = v.get("message_reference")
+  if (mrNode != null && mrNode.kind() == JsonKind.Obj) {
+    refId = jsonGetSnowflake(mrNode, "message_id") ?: Snowflake(0u64)
+  }
+  if (refId.isZero()) {
+    val rmNode = v.get("referenced_message")
+    if (rmNode != null && rmNode.kind() == JsonKind.Obj) {
+      refId = jsonGetSnowflake(rmNode, "id") ?: Snowflake(0u64)
+    }
+  }
+
+  Ok(
+    Message(
+      id,
+      channelId,
+      guildId,
+      author,
+      content,
+      timestamp,
+      tts,
+      mentionEveryone,
+      embeds,
+      attachments,
+      refId
+    )
+  )
+}
+
+// Parse JSON text into a `Message`.
+fun decodeMessageJson(raw: &String): Result<Message, String> {
+  val parsed = parseJson(raw)
+  val root = when (parsed) {
+    is Ok -> parsed.value.share()
+    is Err -> return Err("invalid message json at byte ${parsed.error.at}")
+  }
+  decodeMessage(root)
+}
+
+// Decode a Discord Channel object from a `JsonValue`.
+fun decodeChannel(v: &JsonValue): Result<Channel, String> {
+  if (v.kind() != JsonKind.Obj) {
+    return Err("channel must be a JSON object")
+  }
+  val id = jsonGetSnowflake(v, "id") ?: return Err("missing channel 'id'")
+  val kind = jsonGetU64(v, "type") ?: 0u64
+  val guildId = jsonGetSnowflake(v, "guild_id") ?: Snowflake(0u64)
+  val name = jsonGetStr(v, "name") ?: ""
+  val topic = jsonGetStr(v, "topic") ?: ""
+  Ok(Channel(id, kind, guildId, name, topic))
+}
+
+// Parse JSON text into a `Channel`.
+fun decodeChannelJson(raw: &String): Result<Channel, String> {
+  val parsed = parseJson(raw)
+  val root = when (parsed) {
+    is Ok -> parsed.value.share()
+    is Err -> return Err("invalid channel json at byte ${parsed.error.at}")
+  }
+  decodeChannel(root)
+}
+
+// Decode a Discord Guild object from a `JsonValue`.
+fun decodeGuild(v: &JsonValue): Result<Guild, String> {
+  if (v.kind() != JsonKind.Obj) {
+    return Err("guild must be a JSON object")
+  }
+  val id = jsonGetSnowflake(v, "id") ?: return Err("missing guild 'id'")
+  val name = jsonGetStr(v, "name") ?: ""
+  val icon = jsonGetStr(v, "icon") ?: ""
+  val ownerId = jsonGetSnowflake(v, "owner_id") ?: Snowflake(0u64)
+  val memberCount = jsonGetU64(v, "member_count") ?: (jsonGetU64(v, "approximate_member_count") ?: 0u64)
+  Ok(Guild(id, name, icon, ownerId, memberCount))
+}
+
+// Parse JSON text into a `Guild`.
+fun decodeGuildJson(raw: &String): Result<Guild, String> {
+  val parsed = parseJson(raw)
+  val root = when (parsed) {
+    is Ok -> parsed.value.share()
+    is Err -> return Err("invalid guild json at byte ${parsed.error.at}")
+  }
+  decodeGuild(root)
+}
+
+private fun decodeInteractionOption(v: &JsonValue): InteractionOption {
+  val name = jsonGetStr(v, "name") ?: ""
+  val kind = jsonGetU64(v, "type") ?: 0u64
+  val valNode = v.get("value")
+  var stringVal = ""
+  var intVal = 0i64
+  var boolVal = false
+  if (valNode != null) {
+    val sv = valNode.asStr()
+    if (sv != null) {
+      stringVal = sv
+    } else {
+      val bv = valNode.asBool()
+      if (bv != null) {
+        boolVal = bv
+      } else {
+        val nv = valNode.asF64()
+        if (nv != null) {
+          intVal = safeF64ToI64(nv) ?: 0i64
+        }
+      }
+    }
+  }
+  InteractionOption(name, kind, stringVal, intVal, boolVal)
+}
+
+// Decode a Discord Interaction object from a `JsonValue`.
+fun decodeInteraction(v: &JsonValue): Result<Interaction, String> {
+  if (v.kind() != JsonKind.Obj) {
+    return Err("interaction must be a JSON object")
+  }
+  val id = jsonGetSnowflake(v, "id") ?: return Err("missing interaction 'id'")
+  val applicationId = jsonGetSnowflake(v, "application_id") ?: Snowflake(0u64)
+  val kind = jsonGetU64(v, "type") ?: 0u64
+  val token = jsonGetStr(v, "token") ?: ""
+  val guildId = jsonGetSnowflake(v, "guild_id") ?: Snowflake(0u64)
+  val channelId = jsonGetSnowflake(v, "channel_id") ?: Snowflake(0u64)
+
+  // Guild interactions place user under `member.user`; DM interactions use top-level `user`.
+  var user = emptyUser()
+  var foundUser = false
+  val memberNode = v.get("member")
+  if (memberNode != null && memberNode.kind() == JsonKind.Obj) {
+    val mu = memberNode.get("user")
+    if (mu != null && mu.kind() == JsonKind.Obj) {
+      user = decodeUser(mu)
+      foundUser = true
+    }
+  }
+  if (!foundUser) {
+    val uNode = v.get("user")
+    if (uNode != null && uNode.kind() == JsonKind.Obj) {
+      user = decodeUser(uNode)
+    }
+  }
+
+  var commandName = ""
+  var customId = ""
+  var options = Buf<InteractionOption>()
+  val dataNode = v.get("data")
+  if (dataNode != null && dataNode.kind() == JsonKind.Obj) {
+    commandName = jsonGetStr(dataNode, "name") ?: ""
+    customId = jsonGetStr(dataNode, "custom_id") ?: ""
+    val optsNode = dataNode.get("options")
+    if (optsNode != null && optsNode.kind() == JsonKind.Arr) {
+      val n = optsNode.size()
+      if (n > 0u64) {
+        var p = optsNode.firstOf(optsNode.node())
+        for (i in 0u64 until n) {
+          val item = optsNode.valueOf(p)
+          if (item.kind() == JsonKind.Obj) {
+            options.push(decodeInteractionOption(item))
+          }
+          if (i + 1u64 < n) { p = optsNode.nextOf(p) }
+        }
+      }
+    }
+  }
+
+  Ok(
+    Interaction(
+      id,
+      applicationId,
+      kind,
+      token,
+      guildId,
+      channelId,
+      user,
+      commandName,
+      customId,
+      options
+    )
+  )
+}
+
+// Parse JSON text into an `Interaction`.
+fun decodeInteractionJson(raw: &String): Result<Interaction, String> {
+  val parsed = parseJson(raw)
+  val root = when (parsed) {
+    is Ok -> parsed.value.share()
+    is Err -> return Err("invalid interaction json at byte ${parsed.error.at}")
+  }
+  decodeInteraction(root)
+}
+
+// Decode a Gateway OP 0 Dispatch event by event name `t` and data JSON `d`.
+fun decodeDispatchEvent(eventName: &String, dataJson: &String): Result<GatewayEvent, String> {
+  if (eventName == "READY") {
+    val r = decodeReadyData(dataJson)
+    return when (r) {
+      is Ok -> Ok(GatewayEvent.Ready(r.value.share()))
+      is Err -> Err(r.error.share())
+    }
+  }
+  if (eventName == "RESUMED") {
+    return Ok(GatewayEvent.Resumed)
+  }
+  if (eventName == "MESSAGE_CREATE") {
+    val r = decodeMessageJson(dataJson)
+    return when (r) {
+      is Ok -> Ok(GatewayEvent.MessageCreate(r.value.share()))
+      is Err -> Err(r.error.share())
+    }
+  }
+  if (eventName == "MESSAGE_UPDATE") {
+    val r = decodeMessageJson(dataJson)
+    return when (r) {
+      is Ok -> Ok(GatewayEvent.MessageUpdate(r.value.share()))
+      is Err -> Err(r.error.share())
+    }
+  }
+  if (eventName == "MESSAGE_DELETE") {
+    val parsed = parseJson(dataJson)
+    val root = when (parsed) {
+      is Ok -> parsed.value.share()
+      is Err -> return Err("invalid MESSAGE_DELETE json at byte ${parsed.error.at}")
+    }
+    if (root.kind() != JsonKind.Obj) {
+      return Err("MESSAGE_DELETE payload must be a JSON object")
+    }
+    val id = jsonGetSnowflake(root, "id") ?: return Err("missing MESSAGE_DELETE 'id'")
+    val channelId = jsonGetSnowflake(root, "channel_id") ?: return Err("missing MESSAGE_DELETE 'channel_id'")
+    val guildId = jsonGetSnowflake(root, "guild_id") ?: Snowflake(0u64)
+    return Ok(GatewayEvent.MessageDelete(id, channelId, guildId))
+  }
+  if (eventName == "GUILD_CREATE") {
+    val r = decodeGuildJson(dataJson)
+    return when (r) {
+      is Ok -> Ok(GatewayEvent.GuildCreate(r.value.share()))
+      is Err -> Err(r.error.share())
+    }
+  }
+  if (eventName == "INTERACTION_CREATE") {
+    val r = decodeInteractionJson(dataJson)
+    return when (r) {
+      is Ok -> Ok(GatewayEvent.InteractionCreate(r.value.share()))
+      is Err -> Err(r.error.share())
+    }
+  }
+  Ok(GatewayEvent.RawDispatch(eventName.share(), dataJson.share()))
+}
+
+// ---- REST Encoders & Decoders -------------------------------------------------------------
+
+// Encode an `Embed` into a `JsonValue` object, omitting empty optional fields.
+fun encodeEmbedJson(e: &Embed): JsonValue {
+  var obj = jsonObject()
+  if (e.title.len > 0u64) {
+    obj = obj.with("title", jsonStr(e.title.share()))
+  }
+  if (e.description.len > 0u64) {
+    obj = obj.with("description", jsonStr(e.description.share()))
+  }
+  if (e.url.len > 0u64) {
+    obj = obj.with("url", jsonStr(e.url.share()))
+  }
+  if (e.color != 0u32) {
+    obj = obj.with("color", jsonNum(e.color.toU64().toF64()))
+  }
+  if (e.timestamp.len > 0u64) {
+    obj = obj.with("timestamp", jsonStr(e.timestamp.share()))
+  }
+  val ftr = e.footer.share()
+  if (ftr != null) {
+    var fObj = jsonObject().with("text", jsonStr(ftr.text.share()))
+    if (ftr.iconUrl.len > 0u64) {
+      fObj = fObj.with("icon_url", jsonStr(ftr.iconUrl.share()))
+    }
+    obj = obj.with("footer", fObj)
+  }
+  val aut = e.author.share()
+  if (aut != null) {
+    var aObj = jsonObject().with("name", jsonStr(aut.name.share()))
+    if (aut.url.len > 0u64) {
+      aObj = aObj.with("url", jsonStr(aut.url.share()))
+    }
+    if (aut.iconUrl.len > 0u64) {
+      aObj = aObj.with("icon_url", jsonStr(aut.iconUrl.share()))
+    }
+    obj = obj.with("author", aObj)
+  }
+  if (e.fields.len > 0u64) {
+    var arr = jsonArray()
+    for (i in 0u64 until e.fields.len) {
+      val fld = e.fields[i].share()
+      val fldObj = jsonObject()
+        .with("name", jsonStr(fld.name.share()))
+        .with("value", jsonStr(fld.value.share()))
+        .with("inline", jsonBool(fld.inlineField))
+      arr = arr.plus(fldObj)
+    }
+    obj = obj.with("fields", arr)
+  }
+  obj
+}
+
+private fun encodeEmbedsArray(embeds: &Buf<Embed>): JsonValue {
+  var arr = jsonArray()
+  for (i in 0u64 until embeds.len) {
+    arr = arr.plus(encodeEmbedJson(embeds[i]))
+  }
+  arr
+}
+
+// Encode a REST `POST /channels/{channel.id}/messages` request body.
+fun encodeCreateMessageJson(params: &CreateMessageParams): String {
+  var obj = jsonObject()
+  if (params.content.len > 0u64 || params.embeds.len == 0u64) {
+    obj = obj.with("content", jsonStr(params.content.share()))
+  }
+  if (params.tts) {
+    obj = obj.with("tts", jsonBool(true))
+  }
+  if (params.embeds.len > 0u64) {
+    obj = obj.with("embeds", encodeEmbedsArray(params.embeds))
+  }
+  if (!params.replyToMessageId.isZero()) {
+    val refObj = jsonObject().with("message_id", jsonStr(params.replyToMessageId.toString()))
+    obj = obj.with("message_reference", refObj)
+  }
+  obj.stringify()
+}
+
+// Encode a REST `PATCH /channels/{channel.id}/messages/{message.id}` request body.
+fun encodeEditMessageJson(content: &String, embeds: &Buf<Embed>): String {
+  var obj = jsonObject().with("content", jsonStr(content.share()))
+  if (embeds.len > 0u64) {
+    obj = obj.with("embeds", encodeEmbedsArray(embeds))
+  }
+  obj.stringify()
+}
+
+// Encode a REST Interaction callback response payload.
+fun encodeInteractionResponseJson(resp: &InteractionResponse): String {
+  val root = jsonObject().with("type", jsonNum(resp.kind.toF64()))
+  if (resp.kind == INTERACTION_RESP_PONG) {
+    return root.stringify()
+  }
+  var dataObj = jsonObject()
+  if (resp.content.len > 0u64) {
+    dataObj = dataObj.with("content", jsonStr(resp.content.share()))
+  }
+  if (resp.embeds.len > 0u64) {
+    dataObj = dataObj.with("embeds", encodeEmbedsArray(resp.embeds))
+  }
+  if (resp.ephemeral) {
+    // MessageFlags.EPHEMERAL = 1 << 6 = 64
+    dataObj = dataObj.with("flags", jsonNum(64.0f64))
+  }
+  root.with("data", dataObj).stringify()
+}
+
+// Encode a REST Application Slash Command registration payload.
+fun encodeSlashCommandJson(cmd: &SlashCommandDef): String {
+  var obj = jsonObject()
+    .with("name", jsonStr(cmd.name.share()))
+    .with("description", jsonStr(cmd.description.share()))
+    .with("type", jsonNum(1.0f64))
+  if (cmd.options.len > 0u64) {
+    var arr = jsonArray()
+    for (i in 0u64 until cmd.options.len) {
+      val opt = cmd.options[i].share()
+      val optObj = jsonObject()
+        .with("name", jsonStr(opt.name.share()))
+        .with("description", jsonStr(opt.description.share()))
+        .with("type", jsonNum(opt.kind.toF64()))
+        .with("required", jsonBool(opt.required))
+      arr = arr.plus(optObj)
+    }
+    obj = obj.with("options", arr)
+  }
+  obj.stringify()
+}
+
+// Decode `{"url":"wss://..."}` from `GET /gateway/bot`.
+fun decodeGatewayBotUrl(raw: &String): Result<String, String> {
+  val parsed = parseJson(raw)
+  val root = when (parsed) {
+    is Ok -> parsed.value.share()
+    is Err -> return Err("invalid gateway/bot json at byte ${parsed.error.at}")
+  }
+  if (root.kind() != JsonKind.Obj) {
+    return Err("gateway/bot response must be a JSON object")
+  }
+  val url = jsonGetStr(root, "url") ?: return Err("missing 'url' in gateway/bot response")
+  if (url.len == 0u64) {
+    return Err("empty 'url' in gateway/bot response")
+  }
+  Ok(url)
+}
+
+// Decode `{"retry_after": 1.25}` from a Discord HTTP 429 body into milliseconds (ceiling rounded).
+fun decodeRateLimit429RetryMs(raw: &String): U64? {
+  val parsed = parseJson(raw)
+  val root = when (parsed) {
+    is Ok -> parsed.value.share()
+    is Err -> return null
+  }
+  if (root.kind() != JsonKind.Obj) {
+    return null
+  }
+  val ra = root.get("retry_after") ?: return null
+  val num = ra.asF64()
+  if (num != null) {
+    if (num < 0.0f64) { return null }
+    return parseSecondsToMs(ra.stringify())
+  }
+  val s = ra.asStr()
+  if (s != null) {
+    val sb = s.utf8
+    if (sb.len == 0u64) { return null }
+    var hasDigit = false
+    for (i in 0u64 until sb.len) {
+      if (sb[i] >= 48u8 && sb[i] <= 57u8) { hasDigit = true; break }
+    }
+    if (!hasDigit) { return null }
+    if (sb[0u64] == 45u8) { return null }
+    return parseSecondsToMs(s)
+  }
+  null
+}
