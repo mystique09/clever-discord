@@ -1,0 +1,2732 @@
+package clever_discord
+
+import crypto.ec.ed25519_verify
+import gzip.{gunzip, gzipErrorCode, gzipIsError, gzipSize, gzipWorkspaceSize}
+import std.async.{recvWithTimeoutAsync, sendAllAsync}
+import std.json.{JsonKind, parseJson}
+import std.strings.{fromUtf8Lossy, parseU64, stringBuilder}
+import tls13_p384.{tls13_client_new, tls13_close, tls13_entropy_size, tls13_feed, tls13_output,
+  tls13_read, tls13_state_size, tls13_status, tls13_work_size, tls13_write}
+
+// Pure-CleverLang Discord REST API v10 client over TLS 1.3 (`tls13_p384`) or plain TCP,
+// with HTTP/1.1 framing, RFC 9112 chunked transfer decoding, RFC 1952 gzip decompression,
+// multipart/form-data file uploads, Ed25519 interaction signature verification, and
+// per-route + global rate limiting with automatic HTTP 429 backoff retries.
+// Zero `unsafe`, zero `extern`.
+
+const DISCORD_API_BASE_URL: String = "https://discord.com/api/v10"
+const DISCORD_USER_AGENT: String = "DiscordBot (https://github.com/mystique09/clever-discord, 0.1.0)"
+
+private const REST_TLS_ERR: U64 = 0xFFFFFFFFFFFFFF00u64
+private const REST_TLS_IN_BUF: U64 = 65536u64
+private const REST_TLS_OUT_BUF: U64 = 20480u64
+private const REST_RX_CHUNK: U64 = 16384u64
+private const REST_MAX_HEADER_BYTES: U64 = 65536u64
+private const REST_MAX_BODY_BYTES: U64 = 67108864u64
+private const REST_DEFAULT_CONNECT_TIMEOUT_MS: U64 = 15000u64
+private const REST_DEFAULT_IO_TIMEOUT_MS: U64 = 30000u64
+private const REST_DEFAULT_MAX_RETRIES: U64 = 3u64
+
+// ---- 1. Pure HTTP/1.1 & Multipart Data Types ----------------------------------------------
+
+@derive(Eq)
+data HttpHeader(
+  val name: String,
+  val value: String
+)
+
+@derive(Eq)
+data HttpResponse(
+  val status: U64,
+  val headers: Buf<HttpHeader>,
+  val body: Bytes
+)
+
+@derive(Eq)
+data HttpResponseHead(
+  val status: U64,
+  val headers: Buf<HttpHeader>,
+  val bodyOffset: U64
+)
+
+@derive(Eq)
+data ParsedUrl(
+  val secure: Bool,
+  val host: String,
+  val port: U64,
+  val path: String
+)
+
+// ---- Pure ASCII / Byte Helpers ------------------------------------------------------------
+
+private fun restAsciiLower(c: U8): U8 =
+  if (c >= 65u8 && c <= 90u8) { c + 32u8 } else { c }
+
+private fun restIsOws(c: U8): Bool = c == 32u8 || c == 9u8
+
+private fun restIsAsciiWhitespace(c: U8): Bool =
+  c == 32u8 || c == 9u8 || c == 13u8 || c == 10u8
+
+private fun restSliceBytes(b: &Bytes, from: U64, to: U64): Bytes {
+  val end = if (to <= b.len) { to } else { b.len }
+  if (from >= end) { return Bytes() }
+  val n = end - from
+  var out = Bytes.withCapacity(n)
+  out.append(b.sub(from, n))
+  out
+}
+
+private fun restTrimBytes(b: &Bytes, from: U64, to: U64): Bytes {
+  var s = from
+  var e = if (to <= b.len) { to } else { b.len }
+  while (s < e && restIsAsciiWhitespace(b[s])) decreases (e - s) {
+    s = s + 1u64
+  }
+  while (e > s && restIsAsciiWhitespace(b[e - 1u64])) decreases (e - s) {
+    e = e - 1u64
+  }
+  restSliceBytes(b, s, e)
+}
+
+private fun restEqAsciiIgnoreCase(a: &Bytes, b: &Bytes): Bool {
+  if (a.len != b.len) { return false }
+  for (i in 0u64 until a.len) {
+    if (restAsciiLower(a[i]) != restAsciiLower(b[i])) { return false }
+  }
+  true
+}
+
+private fun restStartsWithIgnoreCase(b: &Bytes, prefix: &Bytes): Bool {
+  if (b.len < prefix.len) { return false }
+  for (i in 0u64 until prefix.len) {
+    if (restAsciiLower(b[i]) != restAsciiLower(prefix[i])) { return false }
+  }
+  true
+}
+
+private fun restFindByte(b: &Bytes, from: U64, to: U64, needle: U8): U64 {
+  val limit = if (to <= b.len) { to } else { b.len }
+  var i = from
+  while (i < limit) decreases (limit - i) {
+    if (b[i] == needle) { return i }
+    i = i + 1u64
+  }
+  limit
+}
+
+private fun restFindHeaderEnd(b: &Bytes): U64 {
+  if (b.len < 4u64) { return 0u64 }
+  val limit = b.len - 3u64
+  var i = 0u64
+  while (i < limit) decreases (limit - i) {
+    if (b[i] == 13u8 && b[i + 1u64] == 10u8 && b[i + 2u64] == 13u8 && b[i + 3u64] == 10u8) {
+      return i + 4u64
+    }
+    i = i + 1u64
+  }
+  0u64
+}
+
+private fun restFindCrlf(b: &Bytes, from: U64, limit: U64): U64 {
+  val end = if (limit <= b.len) { limit } else { b.len }
+  var i = from
+  while (i + 1u64 < end) decreases (end - i) {
+    if (b[i] == 13u8 && b[i + 1u64] == 10u8) { return i }
+    i = i + 1u64
+  }
+  end
+}
+
+private fun restIsAllDigits(b: &Bytes): Bool {
+  if (b.len == 0u64) { return false }
+  for (i in 0u64 until b.len) {
+    val c = b[i]
+    if (c < 48u8 || c > 57u8) { return false }
+  }
+  true
+}
+
+private fun restParseStrictU64(s: &String): U64? {
+  val b = s.utf8
+  if (!restIsAllDigits(b)) { return null }
+  val r = parseU64(s, 10u32)
+  when (r) {
+    is Ok -> r.value
+    is Err -> null
+  }
+}
+
+private fun restHeaderHasToken(headerVal: &String, token: &Bytes): Bool {
+  val b = headerVal.utf8
+  var pos = 0u64
+  while (pos < b.len) decreases (b.len - pos) {
+    val comma = restFindByte(b, pos, b.len, 44u8)
+    val part = restTrimBytes(b, pos, comma)
+    if (restEqAsciiIgnoreCase(part, token)) { return true }
+    pos = if (comma < b.len) { comma + 1u64 } else { b.len }
+  }
+  false
+}
+
+private fun restHasControlOrSpace(b: &Bytes): Bool {
+  for (i in 0u64 until b.len) {
+    val c = b[i]
+    if (c <= 32u8 || c == 127u8) { return true }
+  }
+  false
+}
+
+private fun restContainsColon(s: &String): Bool {
+  val b = s.utf8
+  for (i in 0u64 until b.len) {
+    if (b[i] == 58u8) { return true }
+  }
+  false
+}
+
+private fun restHexDigitUpper(n: U8): U8 =
+  if (n < 10u8) { 48u8 + n } else { 55u8 + n }
+
+private fun restHexDigitLower(n: U8): U8 =
+  if (n < 10u8) { 48u8 + n } else { 87u8 + n }
+
+private fun restHexVal(c: U8): U64? {
+  if (c >= 48u8 && c <= 57u8) { return (c - 48u8).toU64() }
+  if (c >= 97u8 && c <= 102u8) { return (c - 87u8).toU64() }
+  if (c >= 65u8 && c <= 70u8) { return (c - 55u8).toU64() }
+  null
+}
+
+// ---- Pure HTTP/1.1 & Multipart Codecs -----------------------------------------------------
+
+// Parse an `http://` or `https://` URL into host, port, and path+query.
+// Defaults port to 443 for `https://` and 80 for `http://`, strips `#fragment`,
+// and supports IPv4, hostnames, and bracketed IPv6 literals.
+fun parseHttpUrl(url: &String): Result<ParsedUrl, String> {
+  val b = url.utf8
+  var secure = false
+  var pos = 0u64
+  if (restStartsWithIgnoreCase(b, b"https://")) {
+    secure = true
+    pos = 8u64
+  } else if (restStartsWithIgnoreCase(b, b"http://")) {
+    secure = false
+    pos = 7u64
+  } else {
+    return Err("HTTP URL must start with http:// or https://")
+  }
+
+  val effectiveEnd = restFindByte(b, pos, b.len, 35u8)
+  val slashIdx = restFindByte(b, pos, effectiveEnd, 47u8)
+  val qIdx = restFindByte(b, pos, effectiveEnd, 63u8)
+  val authEnd = if (slashIdx < qIdx) { slashIdx } else { qIdx }
+
+  if (pos >= authEnd) {
+    return Err("missing host in HTTP URL")
+  }
+
+  var host = ""
+  var port = if (secure) { 443u64 } else { 80u64 }
+
+  if (b[pos] == 91u8) {
+    // Bracketed IPv6 host: [::1] or [::1]:8080
+    val closeBracket = restFindByte(b, pos + 1u64, authEnd, 93u8)
+    if (closeBracket >= authEnd) {
+      return Err("unterminated IPv6 host bracket in HTTP URL")
+    }
+    val hostRaw = restSliceBytes(b, pos + 1u64, closeBracket)
+    if (hostRaw.len == 0u64 || restHasControlOrSpace(hostRaw)) {
+      return Err("invalid IPv6 host in HTTP URL")
+    }
+    host = String.fromUtf8(hostRaw) ?: return Err("invalid UTF-8 in host")
+    if (closeBracket + 1u64 < authEnd) {
+      if (b[closeBracket + 1u64] != 58u8) {
+        return Err("unexpected character after IPv6 host bracket")
+      }
+      val portRaw = restSliceBytes(b, closeBracket + 2u64, authEnd)
+      if (!restIsAllDigits(portRaw)) {
+        return Err("invalid port in HTTP URL")
+      }
+      val portStr = String.fromUtf8(portRaw) ?: return Err("invalid port")
+      val pVal = restParseStrictU64(portStr) ?: return Err("port out of range: $portStr")
+      if (pVal == 0u64 || pVal > 65535u64) { return Err("port out of range: $pVal") }
+      port = pVal
+    }
+  } else {
+    val colonIdx = restFindByte(b, pos, authEnd, 58u8)
+    val hostRaw = restSliceBytes(b, pos, colonIdx)
+    if (hostRaw.len == 0u64 || restHasControlOrSpace(hostRaw)) {
+      return Err("invalid host in HTTP URL")
+    }
+    host = String.fromUtf8(hostRaw) ?: return Err("invalid UTF-8 in host")
+    if (colonIdx < authEnd) {
+      val portRaw = restSliceBytes(b, colonIdx + 1u64, authEnd)
+      if (!restIsAllDigits(portRaw)) {
+        return Err("invalid port in HTTP URL")
+      }
+      val portStr = String.fromUtf8(portRaw) ?: return Err("invalid port")
+      val pVal = restParseStrictU64(portStr) ?: return Err("port out of range: $portStr")
+      if (pVal == 0u64 || pVal > 65535u64) { return Err("port out of range: $pVal") }
+      port = pVal
+    }
+  }
+
+  var path = "/"
+  if (authEnd < effectiveEnd) {
+    val restRaw = restSliceBytes(b, authEnd, effectiveEnd)
+    if (restHasControlOrSpace(restRaw)) {
+      return Err("invalid control character or whitespace in HTTP URL path")
+    }
+    val restStr = String.fromUtf8(restRaw) ?: return Err("invalid UTF-8 in URL path")
+    path = if (b[authEnd] == 47u8) { restStr } else { "/$restStr" }
+  }
+
+  Ok(ParsedUrl(secure, host, port, path))
+}
+
+private fun formatHttpHostHeader(u: &ParsedUrl): String {
+  var sb = stringBuilder()
+  val isV6 = restContainsColon(u.host)
+  if (isV6) { sb.add("[") }
+  sb.add(u.host)
+  if (isV6) { sb.add("]") }
+  val defaultPort = if (u.secure) { 443u64 } else { 80u64 }
+  if (u.port != defaultPort) {
+    sb.add(":")
+    sb.addU64(u.port)
+  }
+  sb.build()
+}
+
+// Case-insensitive lookup of an HTTP header value by name.
+fun findHttpHeader(headers: &Buf<HttpHeader>, name: &String): String? {
+  val needle = name.utf8
+  for (i in 0u64 until headers.len) {
+    if (restEqAsciiIgnoreCase(headers[i].name.utf8, needle)) {
+      return headers[i].value.share()
+    }
+  }
+  null
+}
+
+private fun methodExpectsContentLength(method: &String): Bool {
+  val mb = method.utf8
+  restEqAsciiIgnoreCase(mb, b"POST") ||
+  restEqAsciiIgnoreCase(mb, b"PUT") ||
+  restEqAsciiIgnoreCase(mb, b"PATCH")
+}
+
+// Encode an HTTP/1.1 request line, headers (`Host` + caller headers + `Content-Length` when
+// needed), CRLF separator, and raw binary body.
+fun encodeHttpRequest(
+  method: &String,
+  hostHeader: &String,
+  path: &String,
+  headers: &Buf<HttpHeader>,
+  body: &Bytes
+): Bytes {
+  var sb = stringBuilder()
+  sb.add(method)
+  sb.add(" ")
+  if (path.utf8.len > 0u64) {
+    sb.add(path)
+  } else {
+    sb.add("/")
+  }
+  sb.add(" HTTP/1.1\r\n")
+  sb.add("Host: ")
+  sb.add(hostHeader)
+  sb.add("\r\n")
+
+  var hasContentLength = false
+  for (i in 0u64 until headers.len) {
+    val h = headers[i].share()
+    if (restEqAsciiIgnoreCase(h.name.utf8, b"Host")) {
+      // Host is already emitted from `hostHeader`.
+    } else {
+      if (restEqAsciiIgnoreCase(h.name.utf8, b"Content-Length")) {
+        hasContentLength = true
+      }
+      sb.add(h.name)
+      sb.add(": ")
+      sb.add(h.value)
+      sb.add("\r\n")
+    }
+  }
+
+  if (!hasContentLength && (body.len > 0u64 || methodExpectsContentLength(method))) {
+    sb.add("Content-Length: ")
+    sb.addU64(body.len)
+    sb.add("\r\n")
+  }
+  sb.add("\r\n")
+
+  val headBytes = sb.build().utf8
+  if (body.len == 0u64) { return headBytes }
+  var out = Bytes.withCapacity(headBytes.len + body.len)
+  out.append(headBytes)
+  out.append(body)
+  out
+}
+
+// Parse HTTP/1.x response status line and headers from `raw`.
+// Returns `Ok(null)` when `\r\n\r\n` has not yet arrived; otherwise
+// `Ok(HttpResponseHead(status, headers, bodyOffset))`.
+fun parseHttpResponseHead(raw: &Bytes): Result<HttpResponseHead?, String> {
+  val headerEnd = restFindHeaderEnd(raw)
+  if (headerEnd == 0u64) {
+    if (raw.len > REST_MAX_HEADER_BYTES) {
+      return Err("HTTP response headers exceed maximum size")
+    }
+    return Ok(null)
+  }
+
+  val statusLineEnd = restFindCrlf(raw, 0u64, headerEnd)
+  val sp1 = restFindByte(raw, 0u64, statusLineEnd, 32u8)
+  if (sp1 >= statusLineEnd) {
+    return Err("malformed HTTP status line")
+  }
+  val versionBytes = restSliceBytes(raw, 0u64, sp1)
+  if (!restEqAsciiIgnoreCase(versionBytes, b"HTTP/1.1") &&
+      !restEqAsciiIgnoreCase(versionBytes, b"HTTP/1.0")) {
+    return Err("unsupported HTTP response version")
+  }
+
+  val sp2 = restFindByte(raw, sp1 + 1u64, statusLineEnd, 32u8)
+  val codeRaw = restSliceBytes(raw, sp1 + 1u64, sp2)
+  if (codeRaw.len != 3u64 || !restIsAllDigits(codeRaw)) {
+    return Err("invalid HTTP status code")
+  }
+  val codeStr = String.fromUtf8(codeRaw) ?: return Err("invalid HTTP status code")
+  val statusCode = restParseStrictU64(codeStr) ?: return Err("non-numeric HTTP status code")
+  if (statusCode < 100u64 || statusCode > 599u64) {
+    return Err("HTTP status code out of range: $statusCode")
+  }
+
+  var headers = Buf<HttpHeader>()
+  val endExcl = headerEnd - 2u64
+  var pos = statusLineEnd + 2u64
+  while (pos < endExcl) decreases (endExcl - pos) {
+    val lineEnd = restFindCrlf(raw, pos, endExcl)
+    if (lineEnd == pos) { break }
+    val colon = restFindByte(raw, pos, lineEnd, 58u8)
+    if (colon >= lineEnd) {
+      return Err("malformed HTTP header line (missing ':')")
+    }
+    val nameBytes = restTrimBytes(raw, pos, colon)
+    if (nameBytes.len == 0u64) {
+      return Err("empty HTTP header name")
+    }
+    val valBytes = restTrimBytes(raw, colon + 1u64, lineEnd)
+    val name = String.fromUtf8(nameBytes) ?: return Err("invalid UTF-8 in HTTP header name")
+    val value = fromUtf8Lossy(valBytes)
+    headers.push(HttpHeader(name, value))
+    pos = if (lineEnd + 2u64 <= endExcl) { lineEnd + 2u64 } else { endExcl }
+  }
+
+  Ok(HttpResponseHead(statusCode, headers, headerEnd))
+}
+
+private fun restParseChunkSizeHex(raw: &Bytes, from: U64, lineEnd: U64): Result<U64, String> {
+  val semi = restFindByte(raw, from, lineEnd, 59u8)
+  var e = semi
+  while (e > from && restIsOws(raw[e - 1u64])) decreases (e - from) {
+    e = e - 1u64
+  }
+  if (from >= e) {
+    return Err("empty chunk size")
+  }
+  var acc = 0u64
+  val maxBeforeShift = 0x0FFF_FFFF_FFFF_FFFFu64
+  for (i in from until e) {
+    val d = restHexVal(raw[i]) ?: return Err("invalid hex digit in chunk size")
+    if (acc > maxBeforeShift) {
+      return Err("chunk size overflow")
+    }
+    acc = (acc << 4) | d
+  }
+  Ok(acc)
+}
+
+// Decode an RFC 9112 chunked transfer-encoded HTTP body, safely rejecting malformed framing,
+// truncated chunks, missing terminal CRLFs, and length overflows.
+fun decodeChunkedBody(raw: &Bytes): Result<Bytes, String> {
+  var out = Bytes()
+  var pos = 0u64
+  while (pos < raw.len) decreases (raw.len - pos) {
+    val lineEnd = restFindCrlf(raw, pos, raw.len)
+    if (lineEnd >= raw.len) {
+      return Err("truncated chunk size line")
+    }
+    val szRes = restParseChunkSizeHex(raw, pos, lineEnd)
+    val chunkSize = when (szRes) {
+      is Ok -> szRes.value
+      is Err -> return Err(szRes.error.share())
+    }
+    pos = lineEnd + 2u64
+
+    if (chunkSize == 0u64) {
+      // Consume optional trailer header lines until the final empty CRLF line.
+      while (pos < raw.len) decreases (raw.len - pos) {
+        val trEnd = restFindCrlf(raw, pos, raw.len)
+        if (trEnd >= raw.len) {
+          return Err("unterminated chunked trailer section")
+        }
+        if (trEnd == pos) {
+          return Ok(out)
+        }
+        pos = trEnd + 2u64
+      }
+      return Err("missing terminating CRLF after 0-length chunk")
+    }
+
+    if (chunkSize > REST_MAX_BODY_BYTES || out.len > REST_MAX_BODY_BYTES - chunkSize) {
+      return Err("chunked body exceeds maximum allowed size")
+    }
+    if (chunkSize > raw.len - pos) {
+      return Err("truncated chunk payload")
+    }
+    val afterData = pos + chunkSize
+    if (raw.len - afterData < 2u64) {
+      return Err("truncated CRLF after chunk payload")
+    }
+    if (raw[afterData] != 13u8 || raw[afterData + 1u64] != 10u8) {
+      return Err("missing CRLF after chunk payload")
+    }
+    out.append(raw.sub(pos, chunkSize))
+    pos = afterData + 2u64
+  }
+  Err("truncated chunked body: missing 0-length terminator")
+}
+
+// Lightweight check for the network reader: returns `true` once a complete chunked stream
+// terminator (`0\r\n[trailers]\r\n`) is buffered OR a framing syntax error is already present.
+private fun restChunkedReadyOrInvalid(raw: &Bytes): Bool {
+  var pos = 0u64
+  while (pos < raw.len) decreases (raw.len - pos) {
+    val lineEnd = restFindCrlf(raw, pos, raw.len)
+    if (lineEnd >= raw.len) { return false }
+    val szRes = restParseChunkSizeHex(raw, pos, lineEnd)
+    val chunkSize = when (szRes) {
+      is Ok -> szRes.value
+      is Err -> return true
+    }
+    pos = lineEnd + 2u64
+    if (chunkSize == 0u64) {
+      while (pos < raw.len) decreases (raw.len - pos) {
+        val trEnd = restFindCrlf(raw, pos, raw.len)
+        if (trEnd >= raw.len) { return false }
+        if (trEnd == pos) { return true }
+        pos = trEnd + 2u64
+      }
+      return false
+    }
+    if (chunkSize > REST_MAX_BODY_BYTES) { return true }
+    if (chunkSize > raw.len - pos) { return false }
+    val afterData = pos + chunkSize
+    if (raw.len - afterData < 2u64) { return false }
+    if (raw[afterData] != 13u8 || raw[afterData + 1u64] != 10u8) { return true }
+    pos = afterData + 2u64
+  }
+  false
+}
+
+private fun restSanitizeFilename(name: &String): String {
+  val b = name.utf8
+  var sb = stringBuilder()
+  for (i in 0u64 until b.len) {
+    val c = b[i]
+    if (c == 34u8 || c == 92u8) {
+      sb.addChar(95u32)
+    } else if (c != 13u8 && c != 10u8) {
+      sb.bytes.push(c)
+    }
+  }
+  val built = sb.build()
+  if (built.utf8.len == 0u64) { "file.bin" } else { built }
+}
+
+private fun restSanitizeHeaderValue(v: &String, fallback: &String): String {
+  val b = v.utf8
+  var sb = stringBuilder()
+  for (i in 0u64 until b.len) {
+    val c = b[i]
+    if (c != 13u8 && c != 10u8) {
+      sb.bytes.push(c)
+    }
+  }
+  val built = sb.build()
+  if (built.utf8.len == 0u64) { fallback.share() } else { built }
+}
+
+// Encode a Discord REST v10 `multipart/form-data` body carrying `payload_json` + `files[0]`.
+// Preserves arbitrary binary bytes in `fileBytes` verbatim without UTF-8 conversion.
+fun encodeMultipartFormData(
+  boundary: &String,
+  payloadJson: &String,
+  filename: &String,
+  fileBytes: &Bytes,
+  contentType: &String
+): Bytes {
+  val safeFilename = restSanitizeFilename(filename)
+  val safeCt = restSanitizeHeaderValue(contentType, "application/octet-stream")
+
+  var headSb = stringBuilder()
+  headSb.add("--")
+  headSb.add(boundary)
+  headSb.add("\r\nContent-Disposition: form-data; name=\"payload_json\"\r\nContent-Type: application/json\r\n\r\n")
+  headSb.add(payloadJson)
+  headSb.add("\r\n--")
+  headSb.add(boundary)
+  headSb.add("\r\nContent-Disposition: form-data; name=\"files[0]\"; filename=\"")
+  headSb.add(safeFilename)
+  headSb.add("\"\r\nContent-Type: ")
+  headSb.add(safeCt)
+  headSb.add("\r\n\r\n")
+  val headBytes = headSb.build().utf8
+
+  var tailSb = stringBuilder()
+  tailSb.add("\r\n--")
+  tailSb.add(boundary)
+  tailSb.add("--\r\n")
+  val tailBytes = tailSb.build().utf8
+
+  var out = Bytes.withCapacity(headBytes.len + fileBytes.len + tailBytes.len)
+  out.append(headBytes)
+  if (fileBytes.len > 0u64) {
+    out.append(fileBytes)
+  }
+  out.append(tailBytes)
+  out
+}
+
+// Extract Discord `X-RateLimit-*` and `Retry-After` response headers into `RateLimitHeaders`.
+fun extractRateLimitHeaders(headers: &Buf<HttpHeader>): RateLimitHeaders {
+  val bucket = findHttpHeader(headers, "X-RateLimit-Bucket") ?: ""
+  val limitStr = findHttpHeader(headers, "X-RateLimit-Limit")
+  val limit = if (limitStr != null) { restParseStrictU64(limitStr) ?: 0u64 } else { 0u64 }
+  val remStr = findHttpHeader(headers, "X-RateLimit-Remaining")
+  val remaining = if (remStr != null) { restParseStrictU64(remStr) ?: 0u64 } else { 0u64 }
+  val resetStr = findHttpHeader(headers, "X-RateLimit-Reset-After")
+  val resetAfterMs = if (resetStr != null) { parseSecondsToMs(resetStr) } else { 0u64 }
+  val globalStr = findHttpHeader(headers, "X-RateLimit-Global")
+  val scopeStr = findHttpHeader(headers, "X-RateLimit-Scope")
+  val isGlobalFlag = if (globalStr != null) {
+    restEqAsciiIgnoreCase(globalStr.utf8, b"true") || globalStr == "1"
+  } else {
+    false
+  }
+  val isGlobalScope = if (scopeStr != null) {
+    restEqAsciiIgnoreCase(scopeStr.utf8, b"global")
+  } else {
+    false
+  }
+  val retryStr = findHttpHeader(headers, "Retry-After")
+  val retryAfterMs = if (retryStr != null) { parseSecondsToMs(retryStr) } else { 0u64 }
+  RateLimitHeaders(bucket, limit, remaining, resetAfterMs, isGlobalFlag || isGlobalScope, retryAfterMs)
+}
+
+private fun restIsUrlUnreserved(c: U8): Bool =
+  (c >= 65u8 && c <= 90u8) ||
+  (c >= 97u8 && c <= 122u8) ||
+  (c >= 48u8 && c <= 57u8) ||
+  c == 45u8 || c == 46u8 || c == 95u8 || c == 126u8
+
+// Percent-encode all non-unreserved UTF-8 bytes in `s` (RFC 3986) for URL path segments
+// such as Unicode reaction emojis (`🔥` -> `%F0%9F%94%A5`) or custom emojis (`name:id`).
+fun urlEncodePathSegment(s: &String): String {
+  val b = s.utf8
+  var out = Bytes.withCapacity(b.len * 3u64)
+  for (i in 0u64 until b.len) {
+    val c = b[i]
+    if (restIsUrlUnreserved(c)) {
+      out.push(c)
+    } else {
+      out.push(37u8)
+      out.push(restHexDigitUpper((c >> 4) & 0x0Fu8))
+      out.push(restHexDigitUpper(c & 0x0Fu8))
+    }
+  }
+  String.fromUtf8(out) ?: ""
+}
+
+// ---- 2. Pure Ed25519 Discord Interaction Webhook Signature Verification -------------------
+
+// Verify a Discord HTTP Interaction webhook request signature (`X-Signature-Ed25519` and
+// `X-Signature-Timestamp`) against the application's 32-byte hex public key and raw body.
+// Pure CleverLang Ed25519 verification via `crypto.ec.ed25519_verify` (0 `unsafe`, 0 `extern`).
+fun verifyDiscordInteractionSignature(
+  publicKeyHex: &String,
+  signatureHex: &String,
+  timestamp: &String,
+  rawBody: &Bytes
+): Bool {
+  val pkHex = publicKeyHex.utf8
+  val sigHex = signatureHex.utf8
+  if (pkHex.len != 64u64 || sigHex.len != 128u64) {
+    return false
+  }
+
+  var pk: Array<U8, 32> = [0u8; 32]
+  for (i in 0u64 until 32u64) {
+    val hi = restHexVal(pkHex[i * 2u64]) ?: return false
+    val lo = restHexVal(pkHex[i * 2u64 + 1u64]) ?: return false
+    pk[i] = ((hi << 4) | lo).truncU8()
+  }
+
+  var sig: Array<U8, 64> = [0u8; 64]
+  for (i in 0u64 until 64u64) {
+    val hi = restHexVal(sigHex[i * 2u64]) ?: return false
+    val lo = restHexVal(sigHex[i * 2u64 + 1u64]) ?: return false
+    sig[i] = ((hi << 4) | lo).truncU8()
+  }
+
+  val tsBytes = timestamp.utf8
+  var msg = Bytes.withCapacity(tsBytes.len + rawBody.len)
+  if (tsBytes.len > 0u64) {
+    msg.append(tsBytes)
+  }
+  if (rawBody.len > 0u64) {
+    msg.append(rawBody)
+  }
+  ed25519_verify(pk, sig, msg)
+}
+
+// ---- 3. Transport & RestClient Configuration ----------------------------------------------
+
+data RestConfig(
+  val token: BotToken,
+  val apiBaseUrl: String,
+  val userAgent: String,
+  val caAnchors: Buf<Bytes>,
+  val connectTimeoutMs: U64,
+  val ioTimeoutMs: U64,
+  val maxRetries: U64
+)
+
+data RestClient(
+  val cfg: RestConfig,
+  val rateLimits: RateLimitStore
+)
+
+private fun restCloneAnchors(anchors: &Buf<Bytes>): Buf<Bytes> {
+  var out = Buf<Bytes>.withCapacity(anchors.len)
+  for (i in 0u64 until anchors.len) {
+    out.push(anchors[i].share())
+  }
+  out
+}
+
+private fun restConfigClone(c: &RestConfig): RestConfig =
+  RestConfig(
+    BotToken(c.token.raw.share()),
+    c.apiBaseUrl.share(),
+    c.userAgent.share(),
+    restCloneAnchors(c.caAnchors),
+    c.connectTimeoutMs,
+    c.ioTimeoutMs,
+    c.maxRetries
+  )
+
+// Create a Discord REST API v10 client authenticated with `token` and default TLS trust anchors.
+fun newRestClient(token: &BotToken): RestClient =
+  RestClient(
+    RestConfig(
+      BotToken(token.raw.share()),
+      DISCORD_API_BASE_URL,
+      DISCORD_USER_AGENT,
+      defaultDiscordAnchors(),
+      REST_DEFAULT_CONNECT_TIMEOUT_MS,
+      REST_DEFAULT_IO_TIMEOUT_MS,
+      REST_DEFAULT_MAX_RETRIES
+    ),
+    newRateLimitStore()
+  )
+
+// Create an unauthenticated Discord REST API v10 client (e.g. for public `GET /gateway`).
+fun newPublicRestClient(): RestClient =
+  RestClient(
+    RestConfig(
+      BotToken(""),
+      DISCORD_API_BASE_URL,
+      DISCORD_USER_AGENT,
+      defaultDiscordAnchors(),
+      REST_DEFAULT_CONNECT_TIMEOUT_MS,
+      REST_DEFAULT_IO_TIMEOUT_MS,
+      REST_DEFAULT_MAX_RETRIES
+    ),
+    newRateLimitStore()
+  )
+
+fun RestClient.withApiBaseUrl(this, url: &String): RestClient {
+  val c = restConfigClone(this.cfg)
+  RestClient(
+    RestConfig(
+      BotToken(c.token.raw.share()),
+      url.share(),
+      c.userAgent.share(),
+      restCloneAnchors(c.caAnchors),
+      c.connectTimeoutMs,
+      c.ioTimeoutMs,
+      c.maxRetries
+    ),
+    this.rateLimits.share()
+  )
+}
+
+fun RestClient.withUserAgent(this, ua: &String): RestClient {
+  val c = restConfigClone(this.cfg)
+  RestClient(
+    RestConfig(
+      BotToken(c.token.raw.share()),
+      c.apiBaseUrl.share(),
+      ua.share(),
+      restCloneAnchors(c.caAnchors),
+      c.connectTimeoutMs,
+      c.ioTimeoutMs,
+      c.maxRetries
+    ),
+    this.rateLimits.share()
+  )
+}
+
+fun RestClient.withCaAnchor(this, der: &Bytes): RestClient {
+  val c = restConfigClone(this.cfg)
+  var anchors = Buf<Bytes>.withCapacity(c.caAnchors.len + 1u64)
+  anchors.push(restSliceBytes(der, 0u64, der.len))
+  for (i in 0u64 until c.caAnchors.len) {
+    anchors.push(c.caAnchors[i].share())
+  }
+  RestClient(
+    RestConfig(
+      BotToken(c.token.raw.share()),
+      c.apiBaseUrl.share(),
+      c.userAgent.share(),
+      anchors,
+      c.connectTimeoutMs,
+      c.ioTimeoutMs,
+      c.maxRetries
+    ),
+    this.rateLimits.share()
+  )
+}
+
+fun RestClient.withCaAnchors(this, anchors: &Buf<Bytes>): RestClient {
+  val c = restConfigClone(this.cfg)
+  RestClient(
+    RestConfig(
+      BotToken(c.token.raw.share()),
+      c.apiBaseUrl.share(),
+      c.userAgent.share(),
+      restCloneAnchors(anchors),
+      c.connectTimeoutMs,
+      c.ioTimeoutMs,
+      c.maxRetries
+    ),
+    this.rateLimits.share()
+  )
+}
+
+fun RestClient.withTimeouts(this, connectMs: U64, ioMs: U64): RestClient {
+  val c = restConfigClone(this.cfg)
+  RestClient(
+    RestConfig(
+      BotToken(c.token.raw.share()),
+      c.apiBaseUrl.share(),
+      c.userAgent.share(),
+      restCloneAnchors(c.caAnchors),
+      connectMs,
+      ioMs,
+      c.maxRetries
+    ),
+    this.rateLimits.share()
+  )
+}
+
+fun RestClient.withMaxRetries(this, n: U64): RestClient {
+  val c = restConfigClone(this.cfg)
+  RestClient(
+    RestConfig(
+      BotToken(c.token.raw.share()),
+      c.apiBaseUrl.share(),
+      c.userAgent.share(),
+      restCloneAnchors(c.caAnchors),
+      c.connectTimeoutMs,
+      c.ioTimeoutMs,
+      n
+    ),
+    this.rateLimits.share()
+  )
+}
+
+// ---- Internal Stream & HTTP/TLS Transport Helpers -----------------------------------------
+
+private data RestStream(
+  val h: U64,
+  val isTls: Bool,
+  val st: Bytes,
+  val wk: Bytes,
+  val ks: Array<Secret<U8>, 3072>,
+  val tlsIn: Bytes,
+  val tlsInPos: U64,
+  val tlsInLen: U64,
+  val tlsOut: Bytes,
+  val failed: Bool
+)
+
+private fun restStreamClosed(): RestStream =
+  RestStream(0u64, false, Bytes(), Bytes(), [0u8; 3072], Bytes(), 0u64, 0u64, Bytes(), true)
+
+private fun restStreamPlain(c: U64): RestStream =
+  RestStream(c, false, Bytes(), Bytes(), [0u8; 3072], Bytes(), 0u64, 0u64, Bytes(), false)
+
+private fun restJoinPaths(basePath: &String, reqPath: &String): String {
+  val bb = basePath.utf8
+  val rb = reqPath.utf8
+  if (rb.len == 0u64) {
+    return if (bb.len > 0u64) { basePath.share() } else { "/" }
+  }
+  var bEnd = bb.len
+  while (bEnd > 0u64 && bb[bEnd - 1u64] == 47u8) decreases (bEnd) {
+    bEnd = bEnd - 1u64
+  }
+  var sb = stringBuilder()
+  if (bEnd > 0u64) {
+    sb.bytes.append(bb.sub(0u64, bEnd))
+  }
+  if (rb[0u64] != 47u8) {
+    sb.add("/")
+  }
+  sb.add(reqPath)
+  sb.build()
+}
+
+private fun restBuildWireRequest(
+  cfg: &RestConfig,
+  baseUrl: &ParsedUrl,
+  method: &String,
+  path: &String,
+  body: &Bytes,
+  contentType: &String
+): Bytes {
+  val fullPath = restJoinPaths(baseUrl.path, path)
+  val hostHeader = formatHttpHostHeader(baseUrl)
+  var headers = Buf<HttpHeader>()
+  if (cfg.userAgent.utf8.len > 0u64) {
+    headers.push(HttpHeader("User-Agent", cfg.userAgent.share()))
+  }
+  headers.push(HttpHeader("Accept", "application/json"))
+  headers.push(HttpHeader("Accept-Encoding", "gzip"))
+  headers.push(HttpHeader("Connection", "close"))
+  if (!cfg.token.isEmpty()) {
+    headers.push(HttpHeader("Authorization", cfg.token.authHeader()))
+  }
+  if (contentType.utf8.len > 0u64) {
+    headers.push(HttpHeader("Content-Type", contentType.share()))
+  }
+  encodeHttpRequest(method, hostHeader, fullPath, headers, body)
+}
+
+private fun restMaybeGunzip(headers: &Buf<HttpHeader>, body: &Bytes): Result<Bytes, String> {
+  val enc = findHttpHeader(headers, "Content-Encoding")
+  if (enc == null || body.len == 0u64 || !restHeaderHasToken(enc, b"gzip")) {
+    return Ok(restSliceBytes(body, 0u64, body.len))
+  }
+  val n = gzipSize(body)
+  if (gzipIsError(n)) {
+    return Err("invalid gzip response (code ${gzipErrorCode(n)})")
+  }
+  if (n > REST_MAX_BODY_BYTES) {
+    return Err("gzip response exceeds maximum allowed size ($n bytes)")
+  }
+  var out = Bytes.zeros(n)
+  var ws = Bytes.zeros(gzipWorkspaceSize())
+  val r = gunzip(out, body, ws)
+  if (gzipIsError(r)) {
+    return Err("gzip decompression failed (code ${gzipErrorCode(r)})")
+  }
+  if (r == out.len) {
+    Ok(out)
+  } else {
+    Ok(restSliceBytes(out, 0u64, r))
+  }
+}
+
+private fun restFinalizeHttpBody(
+  method: &String,
+  status: U64,
+  headers: &Buf<HttpHeader>,
+  rawBody: &Bytes,
+  isChunked: Bool,
+  hasContentLength: Bool,
+  contentLength: U64
+): Result<HttpResponse, String> {
+  if (status == 204u64 || status == 304u64 || restEqAsciiIgnoreCase(method.utf8, b"HEAD")) {
+    return Ok(HttpResponse(status, headers.share(), Bytes()))
+  }
+  val unframed = if (isChunked) {
+    val dec = decodeChunkedBody(rawBody)
+    when (dec) {
+      is Ok -> dec.value.share()
+      is Err -> return Err("failed to decode chunked HTTP body: ${dec.error}")
+    }
+  } else if (hasContentLength) {
+    if (rawBody.len < contentLength) {
+      return Err("truncated HTTP response body (expected $contentLength bytes, got ${rawBody.len})")
+    }
+    restSliceBytes(rawBody, 0u64, contentLength)
+  } else {
+    restSliceBytes(rawBody, 0u64, rawBody.len)
+  }
+
+  val bodyRes = restMaybeGunzip(headers, unframed)
+  when (bodyRes) {
+    is Ok -> Ok(HttpResponse(status, headers.share(), bodyRes.value.share()))
+    is Err -> Err(bodyRes.error.share())
+  }
+}
+
+private fun restBodyHasGlobal429(bodyStr: &String): Bool {
+  val parsed = parseJson(bodyStr)
+  val root = when (parsed) {
+    is Ok -> parsed.value.share()
+    is Err -> return false
+  }
+  if (root.kind() != JsonKind.Obj) { return false }
+  jsonGetBool(root, "global") ?: false
+}
+
+// ---- Sync TCP + TLS 1.3 (`tls13_p384`) Transport ------------------------------------------
+
+private fun restSendAllRaw(net: &mut Net, c: U64, src: &Bytes): Bool {
+  var put = 0u64
+  for (k in 0u64 until src.len + 1u64) {
+    if (put >= src.len) { break }
+    val n = net.send(c, src.sub(put, src.len - put))
+    if (n == 0u64 || n == fsFail || n > src.len - put) { return false }
+    put = put + n
+  }
+  put == src.len
+}
+
+private fun restTlsDrain(net: &mut Net, c: U64, st: &mut Bytes, wk: &Bytes, out: &mut Bytes): Bool {
+  for (k in 0u64 until 1048576u64) {
+    val n = tls13_output(st, wk, out)
+    if (n >= REST_TLS_ERR) { return false }
+    if (n == 0u64) { return true }
+    if (!restSendAllRaw(net, c, out.sub(0u64, n))) { return false }
+  }
+  true
+}
+
+private fun restTlsHandshakeSync(
+  net: &mut Net,
+  rng: &mut Rng,
+  c: U64,
+  host: &Bytes,
+  anchor: &Bytes,
+  nowSecs: U64,
+  timeoutMs: U64
+): Result<RestStream, String> {
+  var st = Bytes.zeros(tls13_state_size())
+  var wk = Bytes.zeros(tls13_work_size())
+  var ks: Array<Secret<U8>, 3072> = [0u8; 3072]
+  var ent = Bytes.zeros(tls13_entropy_size())
+  rng.fill(ent)
+  if (tls13_client_new(st, wk, ks, ent, host, anchor, 3u64, 3u64, nowSecs) != 0u64) {
+    ks.fill(0u8)
+    return Err("TLS 1.3 client rejected configuration (invalid anchor or host > 255 bytes)")
+  }
+  var out = Bytes.zeros(REST_TLS_OUT_BUF)
+  var inb = Bytes.zeros(REST_TLS_IN_BUF)
+  var pos = 0u64
+  var len = 0u64
+  if (!restTlsDrain(net, c, st, wk, out)) {
+    ks.fill(0u8)
+    return Err("TLS 1.3 connection failed while sending ClientHello")
+  }
+  for (k in 0u64 until 100000u64) {
+    val s = tls13_status(st, wk)
+    if (s >= REST_TLS_ERR) {
+      ks.fill(0u8)
+      return Err("TLS 1.3 engine error during handshake")
+    }
+    if ((s & 8u64) != 0u64) {
+      restTlsDrain(net, c, st, wk, out)
+      ks.fill(0u8)
+      val alert = (s >> 8) & 0x1ffu64
+      val code = if (alert >= 256u64) { alert - 256u64 } else { alert }
+      return Err("TLS 1.3 handshake failed with alert $code")
+    }
+    if ((s & 1u64) != 0u64) {
+      return Ok(RestStream(c, true, st, wk, ks, inb, pos, len, out, false))
+    }
+    if (pos >= len) {
+      val n = net.recvTimeout(c, inb, timeoutMs)
+      if (n == 0u64 || n == fsFail || n == netAgain || n > inb.len) {
+        ks.fill(0u8)
+        val why = if (n == netAgain) { "timed out" } else { "closed" }
+        return Err("TLS 1.3 handshake $why")
+      }
+      pos = 0u64
+      len = n
+    }
+    val used = tls13_feed(st, wk, ks, inb.sub(pos, len - pos))
+    if (used >= REST_TLS_ERR || used > len - pos) {
+      ks.fill(0u8)
+      return Err("TLS 1.3 feed error during handshake")
+    }
+    pos = pos + used
+    if (!restTlsDrain(net, c, st, wk, out)) {
+      ks.fill(0u8)
+      return Err("TLS 1.3 send failed during handshake")
+    }
+    if (used == 0u64 && (tls13_status(st, wk) & 9u64) == 0u64) {
+      ks.fill(0u8)
+      return Err("TLS 1.3 handshake stalled")
+    }
+  }
+  ks.fill(0u8)
+  Err("TLS 1.3 handshake did not complete")
+}
+
+private fun restStreamConnectSync(
+  net: &mut Net,
+  rng: &mut Rng,
+  host: &String,
+  port: U64,
+  secure: Bool,
+  caAnchors: &Buf<Bytes>,
+  nowSecs: U64,
+  timeoutMs: U64
+): Result<RestStream, String> {
+  if (!secure) {
+    val c = net.connectTimeout(host.utf8, port, timeoutMs)
+    if (c == 0u64) {
+      return Err("cannot connect to ${host}:${port}")
+    }
+    net.setNoDelay(c, 1u64)
+    return Ok(restStreamPlain(c))
+  }
+
+  if (caAnchors.len == 0u64) {
+    return Err("https:// requires TLS 1.3 CA trust anchors (caAnchors) to be configured")
+  }
+
+  var lastErr = "TLS 1.3 handshake failed"
+  for (i in 0u64 until caAnchors.len) {
+    val c = net.connectTimeout(host.utf8, port, timeoutMs)
+    if (c == 0u64) {
+      return Err("cannot connect to ${host}:${port}")
+    }
+    net.setNoDelay(c, 1u64)
+    val anchor = caAnchors[i].share()
+    val hs = restTlsHandshakeSync(net, rng, c, host.utf8, anchor, nowSecs, timeoutMs)
+    when (hs) {
+      is Ok -> return hs
+      is Err -> {
+        net.close(c)
+        lastErr = hs.error.share()
+      }
+    }
+  }
+  Err(lastErr)
+}
+
+private fun restStreamWriteAllSync(
+  s0: &mut RestStream,
+  net: &mut Net,
+  payload: &Bytes
+): Result<Bool, String> {
+  if (s0.h == 0u64 || s0.failed) { return Err("stream is closed") }
+  if (!s0.isTls) {
+    if (!restSendAllRaw(net, s0.h, payload)) {
+      s0 = s0.copy(failed = true)
+      return Err("TCP write failed")
+    }
+    return Ok(true)
+  }
+
+  var st = s0.st.share()
+  var wk = s0.wk.share()
+  var out = s0.tlsOut.share()
+  var inb = s0.tlsIn.share()
+  val h = s0.h
+  val pos = s0.tlsInPos
+  val len = s0.tlsInLen
+  var ks = s0.ks
+  s0 = restStreamClosed()
+
+  var put = 0u64
+  var why = ""
+  for (k in 0u64 until payload.len + 1u64) {
+    if (put >= payload.len) { break }
+    val w = tls13_write(st, wk, ks, payload.sub(put, payload.len - put))
+    if (w >= REST_TLS_ERR || w > payload.len - put) { why = "TLS 1.3 write error"; break }
+    put = put + w
+    if (!restTlsDrain(net, h, st, wk, out)) { why = "TLS 1.3 socket send failed"; break }
+  }
+  val errNow = why.utf8.len > 0u64
+  s0 = RestStream(h, true, st, wk, ks, inb, pos, len, out, errNow)
+  if (errNow) { return Err(why) }
+  Ok(true)
+}
+
+// Read plaintext bytes into `buf`. Returns `Ok(0u64)` on clean peer EOF / TLS close_notify.
+private fun restStreamRecvSync(
+  s0: &mut RestStream,
+  net: &mut Net,
+  buf: &mut Bytes,
+  timeoutMs: U64
+): Result<U64, String> {
+  if (s0.h == 0u64 || s0.failed) { return Err("stream is closed") }
+  if (!s0.isTls) {
+    val n = net.recvTimeout(s0.h, buf, timeoutMs)
+    if (n == netAgain) {
+      s0 = s0.copy(failed = true)
+      return Err("HTTP read timed out after ${timeoutMs}ms")
+    }
+    if (n == fsFail || n > buf.len) {
+      s0 = s0.copy(failed = true)
+      return Err("TCP recv failed")
+    }
+    return Ok(n)
+  }
+
+  var st = s0.st.share()
+  var wk = s0.wk.share()
+  var out = s0.tlsOut.share()
+  var inb = s0.tlsIn.share()
+  val h = s0.h
+  var pos = s0.tlsInPos
+  var len = s0.tlsInLen
+  var ks = s0.ks
+  s0 = restStreamClosed()
+
+  var res = 0u64
+  var eof = false
+  var why = ""
+
+  for (k in 0u64 until 1000000u64) {
+    val a = tls13_read(st, wk, buf)
+    if (a >= REST_TLS_ERR) { why = "TLS 1.3 read error"; break }
+    if (a > 0u64) { res = a; break }
+    val s = tls13_status(st, wk)
+    if (s >= REST_TLS_ERR) { why = "TLS 1.3 status error"; break }
+    if ((s & 8u64) != 0u64) { why = "TLS 1.3 peer sent fatal alert"; break }
+    if ((s & 2u64) != 0u64) { eof = true; break }
+    if (pos >= len) {
+      val n = net.recvTimeout(h, inb, timeoutMs)
+      if (n == netAgain) { why = "TLS 1.3 read timed out after ${timeoutMs}ms"; break }
+      if (n == 0u64) { eof = true; break }
+      if (n == fsFail || n > inb.len) { why = "TLS 1.3 socket read failed"; break }
+      pos = 0u64
+      len = n
+    }
+    val used = tls13_feed(st, wk, ks, inb.sub(pos, len - pos))
+    if (used >= REST_TLS_ERR || used > len - pos) { why = "TLS 1.3 feed error"; break }
+    pos = pos + used
+    if (!restTlsDrain(net, h, st, wk, out)) { why = "TLS 1.3 send failed"; break }
+    if (used == 0u64 && (tls13_status(st, wk) & 42u64) == 0u64) {
+      why = "TLS 1.3 read stalled"
+      break
+    }
+  }
+
+  if (res == 0u64 && !eof && why.utf8.len == 0u64) {
+    why = "TLS 1.3 read exceeded iteration limit"
+  }
+  val errNow = why.utf8.len > 0u64
+  s0 = RestStream(h, true, st, wk, ks, inb, pos, len, out, errNow)
+  if (errNow) { return Err(why) }
+  Ok(res)
+}
+
+private fun restStreamCloseSync(s0: &mut RestStream, net: &mut Net) {
+  if (s0.h == 0u64) { return }
+  val h = s0.h
+  if (s0.isTls) {
+    var st = s0.st.share()
+    var wk = s0.wk.share()
+    var out = s0.tlsOut.share()
+    var ks = s0.ks
+    val failed = s0.failed
+    s0 = restStreamClosed()
+    if (!failed && tls13_close(st, wk, ks) == 0u64) {
+      restTlsDrain(net, h, st, wk, out)
+    }
+    ks.fill(0u8)
+  } else {
+    s0 = restStreamClosed()
+  }
+  net.close(h)
+}
+
+private fun restDoHttpOnceSync(
+  cfg: &RestConfig,
+  net: &mut Net,
+  rng: &mut Rng,
+  clock: &mut Clock,
+  method: &String,
+  path: &String,
+  body: &Bytes,
+  contentType: &String
+): Result<HttpResponse, String> {
+  val parsedRes = parseHttpUrl(cfg.apiBaseUrl)
+  val baseUrl = when (parsedRes) {
+    is Ok -> parsedRes.value.share()
+    is Err -> return Err(parsedRes.error.share())
+  }
+
+  val nowSecs = clock.wallNow() / 1000000000u64
+  val connRes = restStreamConnectSync(
+    net,
+    rng,
+    baseUrl.host,
+    baseUrl.port,
+    baseUrl.secure,
+    cfg.caAnchors,
+    nowSecs,
+    cfg.connectTimeoutMs
+  )
+  var stream = when (connRes) {
+    is Ok -> connRes.value.share()
+    is Err -> return Err(connRes.error.share())
+  }
+
+  val wireReq = restBuildWireRequest(cfg, baseUrl, method, path, body, contentType)
+  val wr = restStreamWriteAllSync(stream, net, wireReq)
+  when (wr) {
+    is Ok -> {}
+    is Err -> {
+      restStreamCloseSync(stream, net)
+      return Err("failed to send HTTP request: ${wr.error}")
+    }
+  }
+
+  var rx = Bytes()
+  var tmp = Bytes.zeros(REST_RX_CHUNK)
+  var status = 0u64
+  var headers = Buf<HttpHeader>()
+  var bodyOffset = 0u64
+  var gotHead = false
+
+  for (step in 0u64 until 16384u64) {
+    val headRes = parseHttpResponseHead(rx)
+    when (headRes) {
+      is Err -> {
+        restStreamCloseSync(stream, net)
+        return Err(headRes.error.share())
+      }
+      is Ok -> {
+        val hOpt = headRes.value.share()
+        if (hOpt != null) {
+          val stCode = hOpt.status
+          val hdrs = hOpt.headers.share()
+          val off = hOpt.bodyOffset
+          if (stCode >= 100u64 && stCode < 200u64 && stCode != 101u64) {
+            // Skip interim 1xx response (e.g. 100 Continue).
+            rx = restSliceBytes(rx, off, rx.len)
+          } else {
+            status = stCode
+            headers = hdrs
+            bodyOffset = off
+            gotHead = true
+            break
+          }
+        } else {
+          val rd = restStreamRecvSync(stream, net, tmp, cfg.ioTimeoutMs)
+          val n = when (rd) {
+            is Ok -> rd.value
+            is Err -> {
+              restStreamCloseSync(stream, net)
+              return Err(rd.error.share())
+            }
+          }
+          if (n == 0u64) {
+            restStreamCloseSync(stream, net)
+            return Err("connection closed before HTTP response headers completed")
+          }
+          rx.append(tmp.sub(0u64, n))
+        }
+      }
+    }
+  }
+
+  if (!gotHead) {
+    restStreamCloseSync(stream, net)
+    return Err("HTTP response headers incomplete")
+  }
+
+  if (status == 204u64 || status == 304u64 || restEqAsciiIgnoreCase(method.utf8, b"HEAD")) {
+    restStreamCloseSync(stream, net)
+    return Ok(HttpResponse(status, headers, Bytes()))
+  }
+
+  val te = findHttpHeader(headers, "Transfer-Encoding")
+  val isChunked = if (te != null) { restHeaderHasToken(te, b"chunked") } else { false }
+  val clStrOpt = findHttpHeader(headers, "Content-Length")
+  var hasContentLength = false
+  var contentLength = 0u64
+  if (!isChunked) {
+    if (clStrOpt != null) {
+      val clStr: String = clStrOpt
+      val parsedCl = restParseStrictU64(clStr)
+      if (parsedCl != null) {
+        val clVal: U64 = parsedCl
+        if (clVal > REST_MAX_BODY_BYTES) {
+          restStreamCloseSync(stream, net)
+          return Err("HTTP response Content-Length exceeds maximum allowed size ($clVal)")
+        }
+        hasContentLength = true
+        contentLength = clVal
+      } else {
+        restStreamCloseSync(stream, net)
+        return Err("malformed Content-Length header: $clStr")
+      }
+    }
+  }
+
+  var rawBody = restSliceBytes(rx, bodyOffset, rx.len)
+  for (step in 0u64 until 1048576u64) {
+    if (isChunked && restChunkedReadyOrInvalid(rawBody)) { break }
+    if (hasContentLength && rawBody.len >= contentLength) { break }
+    if (rawBody.len > REST_MAX_BODY_BYTES) {
+      restStreamCloseSync(stream, net)
+      return Err("HTTP response body exceeds maximum allowed size")
+    }
+    val rd = restStreamRecvSync(stream, net, tmp, cfg.ioTimeoutMs)
+    val n = when (rd) {
+      is Ok -> rd.value
+      is Err -> {
+        restStreamCloseSync(stream, net)
+        return Err(rd.error.share())
+      }
+    }
+    if (n == 0u64) { break }
+    rawBody.append(tmp.sub(0u64, n))
+  }
+
+  restStreamCloseSync(stream, net)
+  restFinalizeHttpBody(method, status, headers, rawBody, isChunked, hasContentLength, contentLength)
+}
+
+// Non-spinning millisecond sleep for sync `RestClient.request` using a temporary `Net.poller`.
+private fun restSleepMsSync(net: &mut Net, ms: U64) {
+  if (ms == 0u64) { return }
+  val p = net.poller()
+  if (p == 0u64) { return }
+  var evs = Bytes.zeros(16u64)
+  net.wait(p, evs, ms)
+  net.close(p)
+}
+
+private fun restRequestLoopSync(
+  cfg: &RestConfig,
+  rl: &mut RateLimitStore,
+  net: &mut Net,
+  rng: &mut Rng,
+  clock: &mut Clock,
+  method: &String,
+  path: &String,
+  body: &Bytes,
+  contentType: &String
+): Result<HttpResponse, String> {
+  val routeKey = normalizeDiscordRoute(method, path)
+  val totalAttempts = cfg.maxRetries + 1u64
+
+  for (attempt in 0u64 until totalAttempts) {
+    val checkNowMs = clock.now() / 1000000u64
+    val decision = rl.checkWaitMs(routeKey, checkNowMs)
+    if (decision.waitMs > 0u64) {
+      restSleepMsSync(net, decision.waitMs)
+    }
+    val sendNowMs = clock.now() / 1000000u64
+    rl.recordRequest(routeKey, sendNowMs)
+
+    val respRes = restDoHttpOnceSync(cfg, net, rng, clock, method, path, body, contentType)
+    val resp = when (respRes) {
+      is Ok -> respRes.value.share()
+      is Err -> return Err(respRes.error.share())
+    }
+
+    val respNowMs = clock.now() / 1000000u64
+    val rlHeaders = extractRateLimitHeaders(resp.headers)
+    rl.updateFromHeaders(routeKey, rlHeaders, respNowMs)
+
+    if (resp.status == 429u64) {
+      val bodyStr = fromUtf8Lossy(resp.body)
+      val bodyRetry = decodeRateLimit429RetryMs(bodyStr) ?: 0u64
+      var retryMs = rlHeaders.retryAfterMs
+      if (bodyRetry > retryMs) { retryMs = bodyRetry }
+      if (retryMs == 0u64 && rlHeaders.resetAfterMs > 0u64) { retryMs = rlHeaders.resetAfterMs }
+      if (retryMs == 0u64) { retryMs = 1000u64 }
+      val isGlobal = rlHeaders.isGlobal || restBodyHasGlobal429(bodyStr)
+      rl.record429(routeKey, retryMs, isGlobal, respNowMs)
+
+      if (attempt + 1u64 < totalAttempts) {
+        restSleepMsSync(net, retryMs)
+      } else {
+        return Ok(resp)
+      }
+    } else {
+      return Ok(resp)
+    }
+  }
+  Err("HTTP request exhausted retry attempts")
+}
+
+// Execute a synchronous Discord HTTP/HTTPS request with rate-limit tracking, gzip decoding,
+// and automatic HTTP 429 backoff retries up to `cfg.maxRetries`.
+fun RestClient.request(
+  &mut this,
+  net: &mut Net,
+  rng: &mut Rng,
+  clock: &mut Clock,
+  method: &String,
+  path: &String,
+  body: &Bytes,
+  contentType: &String
+): Result<HttpResponse, String> {
+  val cfg = restConfigClone(this.cfg)
+  var rl = this.rateLimits.share()
+  this = RestClient(restConfigClone(cfg), newRateLimitStore())
+  val res = restRequestLoopSync(cfg, rl, net, rng, clock, method, path, body, contentType)
+  this = RestClient(cfg, rl)
+  res
+}
+
+// ---- Suspend Async TCP + TLS 1.3 (`tls13_p384`) Transport ---------------------------------
+
+private suspend fun restTlsDrainAsync(
+  net: &mut Net,
+  c: U64,
+  st: &mut Bytes,
+  wk: &Bytes,
+  out: &mut Bytes
+): Bool {
+  for (k in 0u64 until 1048576u64) {
+    val n = tls13_output(st, wk, out)
+    if (n >= REST_TLS_ERR) { return false }
+    if (n == 0u64) { return true }
+    val sent = sendAllAsync(net, c, out.sub(0u64, n))
+    if (sent < n) { return false }
+  }
+  true
+}
+
+private suspend fun restTlsHandshakeAsync(
+  net: &mut Net,
+  rng: &mut Rng,
+  clock: &mut Clock,
+  c: U64,
+  host: &Bytes,
+  anchor: &Bytes,
+  nowSecs: U64,
+  timeoutMs: U64
+): Result<RestStream, String> {
+  var st = Bytes.zeros(tls13_state_size())
+  var wk = Bytes.zeros(tls13_work_size())
+  var ks: Array<Secret<U8>, 3072> = [0u8; 3072]
+  var ent = Bytes.zeros(tls13_entropy_size())
+  rng.fill(ent)
+  if (tls13_client_new(st, wk, ks, ent, host, anchor, 3u64, 3u64, nowSecs) != 0u64) {
+    ks.fill(0u8)
+    return Err("TLS 1.3 client rejected configuration (invalid anchor or host > 255 bytes)")
+  }
+  var out = Bytes.zeros(REST_TLS_OUT_BUF)
+  var inb = Bytes.zeros(REST_TLS_IN_BUF)
+  var pos = 0u64
+  var len = 0u64
+  if (!restTlsDrainAsync(net, c, st, wk, out)) {
+    ks.fill(0u8)
+    return Err("TLS 1.3 connection failed while sending ClientHello")
+  }
+  for (k in 0u64 until 100000u64) {
+    val s = tls13_status(st, wk)
+    if (s >= REST_TLS_ERR) {
+      ks.fill(0u8)
+      return Err("TLS 1.3 engine error during handshake")
+    }
+    if ((s & 8u64) != 0u64) {
+      restTlsDrainAsync(net, c, st, wk, out)
+      ks.fill(0u8)
+      val alert = (s >> 8) & 0x1ffu64
+      val code = if (alert >= 256u64) { alert - 256u64 } else { alert }
+      return Err("TLS 1.3 handshake failed with alert $code")
+    }
+    if ((s & 1u64) != 0u64) {
+      return Ok(RestStream(c, true, st, wk, ks, inb, pos, len, out, false))
+    }
+    if (pos >= len) {
+      val n = recvWithTimeoutAsync(net, clock, c, inb, timeoutMs)
+      if (n == 0u64 || n == fsFail || n == netAgain || n > inb.len) {
+        ks.fill(0u8)
+        val why = if (n == netAgain) { "timed out" } else { "closed" }
+        return Err("TLS 1.3 handshake $why")
+      }
+      pos = 0u64
+      len = n
+    }
+    val used = tls13_feed(st, wk, ks, inb.sub(pos, len - pos))
+    if (used >= REST_TLS_ERR || used > len - pos) {
+      ks.fill(0u8)
+      return Err("TLS 1.3 feed error during handshake")
+    }
+    pos = pos + used
+    if (!restTlsDrainAsync(net, c, st, wk, out)) {
+      ks.fill(0u8)
+      return Err("TLS 1.3 send failed during handshake")
+    }
+    if (used == 0u64 && (tls13_status(st, wk) & 9u64) == 0u64) {
+      ks.fill(0u8)
+      return Err("TLS 1.3 handshake stalled")
+    }
+  }
+  ks.fill(0u8)
+  Err("TLS 1.3 handshake did not complete")
+}
+
+private suspend fun restStreamConnectAsync(
+  net: &mut Net,
+  rng: &mut Rng,
+  clock: &mut Clock,
+  host: &String,
+  port: U64,
+  secure: Bool,
+  caAnchors: &Buf<Bytes>,
+  nowSecs: U64,
+  timeoutMs: U64
+): Result<RestStream, String> {
+  if (!secure) {
+    val c = net.connectAsync(host.utf8, port)
+    if (c == 0u64) {
+      return Err("cannot connect to ${host}:${port}")
+    }
+    net.setNoDelay(c, 1u64)
+    return Ok(restStreamPlain(c))
+  }
+
+  if (caAnchors.len == 0u64) {
+    return Err("https:// requires TLS 1.3 CA trust anchors (caAnchors) to be configured")
+  }
+
+  var lastErr = "TLS 1.3 handshake failed"
+  for (i in 0u64 until caAnchors.len) {
+    val c = net.connectAsync(host.utf8, port)
+    if (c == 0u64) {
+      return Err("cannot connect to ${host}:${port}")
+    }
+    net.setNoDelay(c, 1u64)
+    val anchor = caAnchors[i].share()
+    val hs = restTlsHandshakeAsync(net, rng, clock, c, host.utf8, anchor, nowSecs, timeoutMs)
+    when (hs) {
+      is Ok -> return hs
+      is Err -> {
+        net.close(c)
+        lastErr = hs.error.share()
+      }
+    }
+  }
+  Err(lastErr)
+}
+
+private suspend fun restStreamWriteAllAsync(
+  s0: &mut RestStream,
+  net: &mut Net,
+  payload: &Bytes
+): Result<Bool, String> {
+  if (s0.h == 0u64 || s0.failed) { return Err("stream is closed") }
+  if (!s0.isTls) {
+    val sent = sendAllAsync(net, s0.h, payload)
+    if (sent < payload.len) {
+      s0 = s0.copy(failed = true)
+      return Err("async TCP write failed")
+    }
+    return Ok(true)
+  }
+
+  var st = s0.st.share()
+  var wk = s0.wk.share()
+  var out = s0.tlsOut.share()
+  var inb = s0.tlsIn.share()
+  val h = s0.h
+  val pos = s0.tlsInPos
+  val len = s0.tlsInLen
+  var ks = s0.ks
+  s0 = restStreamClosed()
+
+  var put = 0u64
+  var why = ""
+  for (k in 0u64 until payload.len + 1u64) {
+    if (put >= payload.len) { break }
+    val w = tls13_write(st, wk, ks, payload.sub(put, payload.len - put))
+    if (w >= REST_TLS_ERR || w > payload.len - put) { why = "TLS 1.3 write error"; break }
+    put = put + w
+    if (!restTlsDrainAsync(net, h, st, wk, out)) { why = "TLS 1.3 async socket send failed"; break }
+  }
+  val errNow = why.utf8.len > 0u64
+  s0 = RestStream(h, true, st, wk, ks, inb, pos, len, out, errNow)
+  if (errNow) { return Err(why) }
+  Ok(true)
+}
+
+private suspend fun restStreamRecvAsync(
+  s0: &mut RestStream,
+  net: &mut Net,
+  clock: &mut Clock,
+  buf: &mut Bytes,
+  timeoutMs: U64
+): Result<U64, String> {
+  if (s0.h == 0u64 || s0.failed) { return Err("stream is closed") }
+  if (!s0.isTls) {
+    val n = recvWithTimeoutAsync(net, clock, s0.h, buf, timeoutMs)
+    if (n == netAgain) {
+      s0 = s0.copy(failed = true)
+      return Err("async HTTP read timed out after ${timeoutMs}ms")
+    }
+    if (n == fsFail || n > buf.len) {
+      s0 = s0.copy(failed = true)
+      return Err("async TCP recv failed")
+    }
+    return Ok(n)
+  }
+
+  var st = s0.st.share()
+  var wk = s0.wk.share()
+  var out = s0.tlsOut.share()
+  var inb = s0.tlsIn.share()
+  val h = s0.h
+  var pos = s0.tlsInPos
+  var len = s0.tlsInLen
+  var ks = s0.ks
+  s0 = restStreamClosed()
+
+  var res = 0u64
+  var eof = false
+  var why = ""
+
+  for (k in 0u64 until 1000000u64) {
+    val a = tls13_read(st, wk, buf)
+    if (a >= REST_TLS_ERR) { why = "TLS 1.3 read error"; break }
+    if (a > 0u64) { res = a; break }
+    val s = tls13_status(st, wk)
+    if (s >= REST_TLS_ERR) { why = "TLS 1.3 status error"; break }
+    if ((s & 8u64) != 0u64) { why = "TLS 1.3 peer sent fatal alert"; break }
+    if ((s & 2u64) != 0u64) { eof = true; break }
+    if (pos >= len) {
+      val n = recvWithTimeoutAsync(net, clock, h, inb, timeoutMs)
+      if (n == netAgain) { why = "TLS 1.3 async read timed out after ${timeoutMs}ms"; break }
+      if (n == 0u64) { eof = true; break }
+      if (n == fsFail || n > inb.len) { why = "TLS 1.3 async socket read failed"; break }
+      pos = 0u64
+      len = n
+    }
+    val used = tls13_feed(st, wk, ks, inb.sub(pos, len - pos))
+    if (used >= REST_TLS_ERR || used > len - pos) { why = "TLS 1.3 feed error"; break }
+    pos = pos + used
+    if (!restTlsDrainAsync(net, h, st, wk, out)) { why = "TLS 1.3 send failed"; break }
+    if (used == 0u64 && (tls13_status(st, wk) & 42u64) == 0u64) {
+      why = "TLS 1.3 read stalled"
+      break
+    }
+  }
+
+  if (res == 0u64 && !eof && why.utf8.len == 0u64) {
+    why = "TLS 1.3 read exceeded iteration limit"
+  }
+  val errNow = why.utf8.len > 0u64
+  s0 = RestStream(h, true, st, wk, ks, inb, pos, len, out, errNow)
+  if (errNow) { return Err(why) }
+  Ok(res)
+}
+
+private suspend fun restStreamCloseAsync(s0: &mut RestStream, net: &mut Net) {
+  if (s0.h == 0u64) { return }
+  val h = s0.h
+  if (s0.isTls) {
+    var st = s0.st.share()
+    var wk = s0.wk.share()
+    var out = s0.tlsOut.share()
+    var ks = s0.ks
+    val failed = s0.failed
+    s0 = restStreamClosed()
+    if (!failed && tls13_close(st, wk, ks) == 0u64) {
+      restTlsDrainAsync(net, h, st, wk, out)
+    }
+    ks.fill(0u8)
+  } else {
+    s0 = restStreamClosed()
+  }
+  net.close(h)
+}
+
+private suspend fun restDoHttpOnceAsync(
+  cfg: &RestConfig,
+  net: &mut Net,
+  rng: &mut Rng,
+  clock: &mut Clock,
+  method: &String,
+  path: &String,
+  body: &Bytes,
+  contentType: &String
+): Result<HttpResponse, String> {
+  val parsedRes = parseHttpUrl(cfg.apiBaseUrl)
+  val baseUrl = when (parsedRes) {
+    is Ok -> parsedRes.value.share()
+    is Err -> return Err(parsedRes.error.share())
+  }
+
+  val nowSecs = clock.wallNow() / 1000000000u64
+  val connRes = restStreamConnectAsync(
+    net,
+    rng,
+    clock,
+    baseUrl.host,
+    baseUrl.port,
+    baseUrl.secure,
+    cfg.caAnchors,
+    nowSecs,
+    cfg.connectTimeoutMs
+  )
+  var stream = when (connRes) {
+    is Ok -> connRes.value.share()
+    is Err -> return Err(connRes.error.share())
+  }
+
+  val wireReq = restBuildWireRequest(cfg, baseUrl, method, path, body, contentType)
+  val wr = restStreamWriteAllAsync(stream, net, wireReq)
+  when (wr) {
+    is Ok -> {}
+    is Err -> {
+      restStreamCloseAsync(stream, net)
+      return Err("failed to send async HTTP request: ${wr.error}")
+    }
+  }
+
+  var rx = Bytes()
+  var tmp = Bytes.zeros(REST_RX_CHUNK)
+  var status = 0u64
+  var headers = Buf<HttpHeader>()
+  var bodyOffset = 0u64
+  var gotHead = false
+
+  for (step in 0u64 until 16384u64) {
+    val headRes = parseHttpResponseHead(rx)
+    when (headRes) {
+      is Err -> {
+        restStreamCloseAsync(stream, net)
+        return Err(headRes.error.share())
+      }
+      is Ok -> {
+        val hOpt = headRes.value.share()
+        if (hOpt != null) {
+          val stCode = hOpt.status
+          val hdrs = hOpt.headers.share()
+          val off = hOpt.bodyOffset
+          if (stCode >= 100u64 && stCode < 200u64 && stCode != 101u64) {
+            rx = restSliceBytes(rx, off, rx.len)
+          } else {
+            status = stCode
+            headers = hdrs
+            bodyOffset = off
+            gotHead = true
+            break
+          }
+        } else {
+          val rd = restStreamRecvAsync(stream, net, clock, tmp, cfg.ioTimeoutMs)
+          val n = when (rd) {
+            is Ok -> rd.value
+            is Err -> {
+              restStreamCloseAsync(stream, net)
+              return Err(rd.error.share())
+            }
+          }
+          if (n == 0u64) {
+            restStreamCloseAsync(stream, net)
+            return Err("connection closed before HTTP response headers completed")
+          }
+          rx.append(tmp.sub(0u64, n))
+        }
+      }
+    }
+  }
+
+  if (!gotHead) {
+    restStreamCloseAsync(stream, net)
+    return Err("HTTP response headers incomplete")
+  }
+
+  if (status == 204u64 || status == 304u64 || restEqAsciiIgnoreCase(method.utf8, b"HEAD")) {
+    restStreamCloseAsync(stream, net)
+    return Ok(HttpResponse(status, headers, Bytes()))
+  }
+
+  val te = findHttpHeader(headers, "Transfer-Encoding")
+  val isChunked = if (te != null) { restHeaderHasToken(te, b"chunked") } else { false }
+  val clStrOpt = findHttpHeader(headers, "Content-Length")
+  var hasContentLength = false
+  var contentLength = 0u64
+  if (!isChunked) {
+    if (clStrOpt != null) {
+      val clStr: String = clStrOpt
+      val parsedCl = restParseStrictU64(clStr)
+      if (parsedCl != null) {
+        val clVal: U64 = parsedCl
+        if (clVal > REST_MAX_BODY_BYTES) {
+          restStreamCloseAsync(stream, net)
+          return Err("HTTP response Content-Length exceeds maximum allowed size ($clVal)")
+        }
+        hasContentLength = true
+        contentLength = clVal
+      } else {
+        restStreamCloseAsync(stream, net)
+        return Err("malformed Content-Length header: $clStr")
+      }
+    }
+  }
+
+  var rawBody = restSliceBytes(rx, bodyOffset, rx.len)
+  for (step in 0u64 until 1048576u64) {
+    if (isChunked && restChunkedReadyOrInvalid(rawBody)) { break }
+    if (hasContentLength && rawBody.len >= contentLength) { break }
+    if (rawBody.len > REST_MAX_BODY_BYTES) {
+      restStreamCloseAsync(stream, net)
+      return Err("HTTP response body exceeds maximum allowed size")
+    }
+    val rd = restStreamRecvAsync(stream, net, clock, tmp, cfg.ioTimeoutMs)
+    val n = when (rd) {
+      is Ok -> rd.value
+      is Err -> {
+        restStreamCloseAsync(stream, net)
+        return Err(rd.error.share())
+      }
+    }
+    if (n == 0u64) { break }
+    rawBody.append(tmp.sub(0u64, n))
+  }
+
+  restStreamCloseAsync(stream, net)
+  restFinalizeHttpBody(method, status, headers, rawBody, isChunked, hasContentLength, contentLength)
+}
+
+private suspend fun restRequestLoopAsync(
+  cfg: &RestConfig,
+  rl: &mut RateLimitStore,
+  net: &mut Net,
+  rng: &mut Rng,
+  clock: &mut Clock,
+  method: &String,
+  path: &String,
+  body: &Bytes,
+  contentType: &String
+): Result<HttpResponse, String> {
+  val routeKey = normalizeDiscordRoute(method, path)
+  val totalAttempts = cfg.maxRetries + 1u64
+
+  for (attempt in 0u64 until totalAttempts) {
+    val checkNowMs = clock.now() / 1000000u64
+    val decision = rl.checkWaitMs(routeKey, checkNowMs)
+    if (decision.waitMs > 0u64) {
+      clock.sleepMs(decision.waitMs)
+    }
+    val sendNowMs = clock.now() / 1000000u64
+    rl.recordRequest(routeKey, sendNowMs)
+
+    val respRes = restDoHttpOnceAsync(cfg, net, rng, clock, method, path, body, contentType)
+    val resp = when (respRes) {
+      is Ok -> respRes.value.share()
+      is Err -> return Err(respRes.error.share())
+    }
+
+    val respNowMs = clock.now() / 1000000u64
+    val rlHeaders = extractRateLimitHeaders(resp.headers)
+    rl.updateFromHeaders(routeKey, rlHeaders, respNowMs)
+
+    if (resp.status == 429u64) {
+      val bodyStr = fromUtf8Lossy(resp.body)
+      val bodyRetry = decodeRateLimit429RetryMs(bodyStr) ?: 0u64
+      var retryMs = rlHeaders.retryAfterMs
+      if (bodyRetry > retryMs) { retryMs = bodyRetry }
+      if (retryMs == 0u64 && rlHeaders.resetAfterMs > 0u64) { retryMs = rlHeaders.resetAfterMs }
+      if (retryMs == 0u64) { retryMs = 1000u64 }
+      val isGlobal = rlHeaders.isGlobal || restBodyHasGlobal429(bodyStr)
+      rl.record429(routeKey, retryMs, isGlobal, respNowMs)
+
+      if (attempt + 1u64 < totalAttempts) {
+        clock.sleepMs(retryMs)
+      } else {
+        return Ok(resp)
+      }
+    } else {
+      return Ok(resp)
+    }
+  }
+  Err("async HTTP request exhausted retry attempts")
+}
+
+// Execute an M:N `suspend` async Discord HTTP/HTTPS request with rate-limit tracking,
+// gzip decoding, and automatic HTTP 429 backoff retries via `clock.sleepMs`.
+suspend fun RestClient.requestAsync(
+  &mut this,
+  net: &mut Net,
+  rng: &mut Rng,
+  clock: &mut Clock,
+  method: &String,
+  path: &String,
+  body: &Bytes,
+  contentType: &String
+): Result<HttpResponse, String> {
+  val cfg = restConfigClone(this.cfg)
+  var rl = this.rateLimits.share()
+  this = RestClient(restConfigClone(cfg), newRateLimitStore())
+  val res = restRequestLoopAsync(cfg, rl, net, rng, clock, method, path, body, contentType)
+  this = RestClient(cfg, rl)
+  res
+}
+
+// ---- 4. High-Level Discord REST v10 Endpoints ---------------------------------------------
+
+private fun restFormatApiError(resp: &HttpResponse): String {
+  val bodyStr = fromUtf8Lossy(resp.body)
+  val parsed = parseJson(bodyStr)
+  when (parsed) {
+    is Ok -> {
+      val root = parsed.value.share()
+      if (root.kind() == JsonKind.Obj) {
+        val msgOpt = jsonGetStr(root, "message")
+        val codeOpt = jsonGetU64(root, "code")
+        if (msgOpt != null) {
+          val msgStr: String = msgOpt
+          if (codeOpt != null) {
+            val codeVal: U64 = codeOpt
+            return "Discord API HTTP ${resp.status} (code $codeVal): $msgStr"
+          }
+          return "Discord API HTTP ${resp.status}: $msgStr"
+        }
+      }
+    }
+    is Err -> {}
+  }
+  val snippetLen = if (resp.body.len > 256u64) { 256u64 } else { resp.body.len }
+  if (snippetLen == 0u64) {
+    return "Discord API HTTP ${resp.status}"
+  }
+  val snippet = fromUtf8Lossy(restSliceBytes(resp.body, 0u64, snippetLen))
+  "Discord API HTTP ${resp.status}: $snippet"
+}
+
+private fun restExpect2xx(resp: &HttpResponse): Result<String, String> {
+  if (resp.status < 200u64 || resp.status >= 300u64) {
+    return Err(restFormatApiError(resp))
+  }
+  Ok(fromUtf8Lossy(resp.body))
+}
+
+private fun restDecodeUserBody(raw: &String): Result<User, String> {
+  val parsed = parseJson(raw)
+  val root = when (parsed) {
+    is Ok -> parsed.value.share()
+    is Err -> return Err("invalid user json at byte ${parsed.error.at}")
+  }
+  if (root.kind() != JsonKind.Obj) {
+    return Err("user response must be a JSON object")
+  }
+  if (jsonGetSnowflake(root, "id") == null) {
+    return Err("missing user 'id'")
+  }
+  Ok(decodeUser(root))
+}
+
+private fun restGenerateBoundary(rng: &mut Rng): String {
+  var randBytes = Bytes.zeros(16u64)
+  rng.fill(randBytes)
+  var sb = stringBuilder()
+  sb.add("----CleverDiscord")
+  for (i in 0u64 until randBytes.len) {
+    val c = randBytes[i]
+    sb.bytes.push(restHexDigitLower((c >> 4) & 0x0Fu8))
+    sb.bytes.push(restHexDigitLower(c & 0x0Fu8))
+  }
+  sb.build()
+}
+
+// `GET /gateway` -> returns Gateway WSS URL (no Bot token required).
+fun RestClient.getGateway(
+  &mut this,
+  net: &mut Net,
+  rng: &mut Rng,
+  clock: &mut Clock
+): Result<String, String> {
+  val r = this.request(net, rng, clock, "GET", "/gateway", Bytes(), "")
+  val resp = when (r) {
+    is Ok -> r.value.share()
+    is Err -> return Err(r.error.share())
+  }
+  val ok = restExpect2xx(resp)
+  val bodyStr = when (ok) {
+    is Ok -> ok.value.share()
+    is Err -> return Err(ok.error.share())
+  }
+  decodeGatewayBotUrl(bodyStr)
+}
+
+// `GET /gateway/bot` -> returns authenticated Gateway WSS URL.
+fun RestClient.getGatewayBot(
+  &mut this,
+  net: &mut Net,
+  rng: &mut Rng,
+  clock: &mut Clock
+): Result<String, String> {
+  val r = this.request(net, rng, clock, "GET", "/gateway/bot", Bytes(), "")
+  val resp = when (r) {
+    is Ok -> r.value.share()
+    is Err -> return Err(r.error.share())
+  }
+  val ok = restExpect2xx(resp)
+  val bodyStr = when (ok) {
+    is Ok -> ok.value.share()
+    is Err -> return Err(ok.error.share())
+  }
+  decodeGatewayBotUrl(bodyStr)
+}
+
+// `GET /users/@me` -> returns the authenticated bot `User`.
+fun RestClient.getCurrentUser(
+  &mut this,
+  net: &mut Net,
+  rng: &mut Rng,
+  clock: &mut Clock
+): Result<User, String> {
+  val r = this.request(net, rng, clock, "GET", "/users/@me", Bytes(), "")
+  val resp = when (r) {
+    is Ok -> r.value.share()
+    is Err -> return Err(r.error.share())
+  }
+  val ok = restExpect2xx(resp)
+  val bodyStr = when (ok) {
+    is Ok -> ok.value.share()
+    is Err -> return Err(ok.error.share())
+  }
+  restDecodeUserBody(bodyStr)
+}
+
+// `POST /channels/{channel.id}/messages` -> create a channel message.
+fun RestClient.sendMessage(
+  &mut this,
+  net: &mut Net,
+  rng: &mut Rng,
+  clock: &mut Clock,
+  channelId: Snowflake,
+  params: &CreateMessageParams
+): Result<Message, String> {
+  val path = "/channels/${channelId.toString()}/messages"
+  val payload = encodeCreateMessageJson(params).utf8
+  val r = this.request(net, rng, clock, "POST", path, payload, "application/json")
+  val resp = when (r) {
+    is Ok -> r.value.share()
+    is Err -> return Err(r.error.share())
+  }
+  val ok = restExpect2xx(resp)
+  val bodyStr = when (ok) {
+    is Ok -> ok.value.share()
+    is Err -> return Err(ok.error.share())
+  }
+  decodeMessageJson(bodyStr)
+}
+
+// Send a plain text message to `channelId`.
+fun RestClient.sendText(
+  &mut this,
+  net: &mut Net,
+  rng: &mut Rng,
+  clock: &mut Clock,
+  channelId: Snowflake,
+  content: &String
+): Result<Message, String> {
+  val params = messageBuilder().withContent(content)
+  this.sendMessage(net, rng, clock, channelId, params)
+}
+
+// Send a single rich `Embed` message to `channelId`.
+fun RestClient.sendEmbed(
+  &mut this,
+  net: &mut Net,
+  rng: &mut Rng,
+  clock: &mut Clock,
+  channelId: Snowflake,
+  e: Embed
+): Result<Message, String> {
+  val params = messageBuilder().embed(e)
+  this.sendMessage(net, rng, clock, channelId, params)
+}
+
+// `POST /channels/{channel.id}/messages` with a multipart/form-data file attachment.
+fun RestClient.sendMessageWithFile(
+  &mut this,
+  net: &mut Net,
+  rng: &mut Rng,
+  clock: &mut Clock,
+  channelId: Snowflake,
+  params: &CreateMessageParams,
+  filename: &String,
+  fileBytes: &Bytes,
+  contentType: &String
+): Result<Message, String> {
+  val path = "/channels/${channelId.toString()}/messages"
+  val boundary = restGenerateBoundary(rng)
+  val payloadJson = encodeCreateMessageJson(params)
+  val mpBody = encodeMultipartFormData(boundary, payloadJson, filename, fileBytes, contentType)
+  val mpCt = "multipart/form-data; boundary=${boundary}"
+  val r = this.request(net, rng, clock, "POST", path, mpBody, mpCt)
+  val resp = when (r) {
+    is Ok -> r.value.share()
+    is Err -> return Err(r.error.share())
+  }
+  val ok = restExpect2xx(resp)
+  val bodyStr = when (ok) {
+    is Ok -> ok.value.share()
+    is Err -> return Err(ok.error.share())
+  }
+  decodeMessageJson(bodyStr)
+}
+
+// `PATCH /channels/{channel.id}/messages/{message.id}` -> edit an existing message.
+fun RestClient.editMessage(
+  &mut this,
+  net: &mut Net,
+  rng: &mut Rng,
+  clock: &mut Clock,
+  channelId: Snowflake,
+  messageId: Snowflake,
+  content: &String,
+  embeds: &Buf<Embed>
+): Result<Message, String> {
+  val path = "/channels/${channelId.toString()}/messages/${messageId.toString()}"
+  val payload = encodeEditMessageJson(content, embeds).utf8
+  val r = this.request(net, rng, clock, "PATCH", path, payload, "application/json")
+  val resp = when (r) {
+    is Ok -> r.value.share()
+    is Err -> return Err(r.error.share())
+  }
+  val ok = restExpect2xx(resp)
+  val bodyStr = when (ok) {
+    is Ok -> ok.value.share()
+    is Err -> return Err(ok.error.share())
+  }
+  decodeMessageJson(bodyStr)
+}
+
+// `DELETE /channels/{channel.id}/messages/{message.id}` -> delete a message.
+fun RestClient.deleteMessage(
+  &mut this,
+  net: &mut Net,
+  rng: &mut Rng,
+  clock: &mut Clock,
+  channelId: Snowflake,
+  messageId: Snowflake
+): Result<Bool, String> {
+  val path = "/channels/${channelId.toString()}/messages/${messageId.toString()}"
+  val r = this.request(net, rng, clock, "DELETE", path, Bytes(), "")
+  val resp = when (r) {
+    is Ok -> r.value.share()
+    is Err -> return Err(r.error.share())
+  }
+  val ok = restExpect2xx(resp)
+  when (ok) {
+    is Ok -> Ok(true)
+    is Err -> Err(ok.error.share())
+  }
+}
+
+// `PUT /channels/{channel.id}/messages/{message.id}/reactions/{emoji}/@me` -> add a reaction.
+fun RestClient.createReaction(
+  &mut this,
+  net: &mut Net,
+  rng: &mut Rng,
+  clock: &mut Clock,
+  channelId: Snowflake,
+  messageId: Snowflake,
+  emoji: &String
+): Result<Bool, String> {
+  val encEmoji = urlEncodePathSegment(emoji)
+  val path = "/channels/${channelId.toString()}/messages/${messageId.toString()}/reactions/${encEmoji}/@me"
+  val r = this.request(net, rng, clock, "PUT", path, Bytes(), "")
+  val resp = when (r) {
+    is Ok -> r.value.share()
+    is Err -> return Err(r.error.share())
+  }
+  val ok = restExpect2xx(resp)
+  when (ok) {
+    is Ok -> Ok(true)
+    is Err -> Err(ok.error.share())
+  }
+}
+
+// `GET /channels/{channel.id}` -> fetch a `Channel`.
+fun RestClient.getChannel(
+  &mut this,
+  net: &mut Net,
+  rng: &mut Rng,
+  clock: &mut Clock,
+  channelId: Snowflake
+): Result<Channel, String> {
+  val path = "/channels/${channelId.toString()}"
+  val r = this.request(net, rng, clock, "GET", path, Bytes(), "")
+  val resp = when (r) {
+    is Ok -> r.value.share()
+    is Err -> return Err(r.error.share())
+  }
+  val ok = restExpect2xx(resp)
+  val bodyStr = when (ok) {
+    is Ok -> ok.value.share()
+    is Err -> return Err(ok.error.share())
+  }
+  decodeChannelJson(bodyStr)
+}
+
+// `GET /guilds/{guild.id}` -> fetch a `Guild`.
+fun RestClient.getGuild(
+  &mut this,
+  net: &mut Net,
+  rng: &mut Rng,
+  clock: &mut Clock,
+  guildId: Snowflake
+): Result<Guild, String> {
+  val path = "/guilds/${guildId.toString()}"
+  val r = this.request(net, rng, clock, "GET", path, Bytes(), "")
+  val resp = when (r) {
+    is Ok -> r.value.share()
+    is Err -> return Err(r.error.share())
+  }
+  val ok = restExpect2xx(resp)
+  val bodyStr = when (ok) {
+    is Ok -> ok.value.share()
+    is Err -> return Err(ok.error.share())
+  }
+  decodeGuildJson(bodyStr)
+}
+
+// `POST /applications/{application.id}/commands` -> register a global slash command.
+fun RestClient.registerGlobalCommand(
+  &mut this,
+  net: &mut Net,
+  rng: &mut Rng,
+  clock: &mut Clock,
+  appId: Snowflake,
+  cmd: &SlashCommandDef
+): Result<String, String> {
+  val path = "/applications/${appId.toString()}/commands"
+  val payload = encodeSlashCommandJson(cmd).utf8
+  val r = this.request(net, rng, clock, "POST", path, payload, "application/json")
+  val resp = when (r) {
+    is Ok -> r.value.share()
+    is Err -> return Err(r.error.share())
+  }
+  restExpect2xx(resp)
+}
+
+// `POST /applications/{application.id}/guilds/{guild.id}/commands` -> register a guild slash command.
+fun RestClient.registerGuildCommand(
+  &mut this,
+  net: &mut Net,
+  rng: &mut Rng,
+  clock: &mut Clock,
+  appId: Snowflake,
+  guildId: Snowflake,
+  cmd: &SlashCommandDef
+): Result<String, String> {
+  val path = "/applications/${appId.toString()}/guilds/${guildId.toString()}/commands"
+  val payload = encodeSlashCommandJson(cmd).utf8
+  val r = this.request(net, rng, clock, "POST", path, payload, "application/json")
+  val resp = when (r) {
+    is Ok -> r.value.share()
+    is Err -> return Err(r.error.share())
+  }
+  restExpect2xx(resp)
+}
+
+// `POST /interactions/{interaction.id}/{interaction.token}/callback` -> respond to an interaction.
+fun RestClient.respondInteraction(
+  &mut this,
+  net: &mut Net,
+  rng: &mut Rng,
+  clock: &mut Clock,
+  interactionId: Snowflake,
+  interactionToken: &String,
+  resp: &InteractionResponse
+): Result<Bool, String> {
+  val encTok = urlEncodePathSegment(interactionToken)
+  val path = "/interactions/${interactionId.toString()}/${encTok}/callback"
+  val payload = encodeInteractionResponseJson(resp).utf8
+  val r = this.request(net, rng, clock, "POST", path, payload, "application/json")
+  val httpResp = when (r) {
+    is Ok -> r.value.share()
+    is Err -> return Err(r.error.share())
+  }
+  val ok = restExpect2xx(httpResp)
+  when (ok) {
+    is Ok -> Ok(true)
+    is Err -> Err(ok.error.share())
+  }
+}
+
+// `PATCH /webhooks/{application.id}/{interaction.token}/messages/@original` -> edit original interaction reply.
+fun RestClient.editOriginalInteractionResponse(
+  &mut this,
+  net: &mut Net,
+  rng: &mut Rng,
+  clock: &mut Clock,
+  appId: Snowflake,
+  interactionToken: &String,
+  content: &String,
+  embeds: &Buf<Embed>
+): Result<Message, String> {
+  val encTok = urlEncodePathSegment(interactionToken)
+  val path = "/webhooks/${appId.toString()}/${encTok}/messages/@original"
+  val payload = encodeEditMessageJson(content, embeds).utf8
+  val r = this.request(net, rng, clock, "PATCH", path, payload, "application/json")
+  val resp = when (r) {
+    is Ok -> r.value.share()
+    is Err -> return Err(r.error.share())
+  }
+  val ok = restExpect2xx(resp)
+  val bodyStr = when (ok) {
+    is Ok -> ok.value.share()
+    is Err -> return Err(ok.error.share())
+  }
+  decodeMessageJson(bodyStr)
+}
+
+// ---- Suspend Async Wrappers for High-Level Discord REST v10 Endpoints ---------------------
+
+suspend fun RestClient.getGatewayAsync(
+  &mut this,
+  net: &mut Net,
+  rng: &mut Rng,
+  clock: &mut Clock
+): Result<String, String> {
+  val r = this.requestAsync(net, rng, clock, "GET", "/gateway", Bytes(), "")
+  val resp = when (r) {
+    is Ok -> r.value.share()
+    is Err -> return Err(r.error.share())
+  }
+  val ok = restExpect2xx(resp)
+  val bodyStr = when (ok) {
+    is Ok -> ok.value.share()
+    is Err -> return Err(ok.error.share())
+  }
+  decodeGatewayBotUrl(bodyStr)
+}
+
+suspend fun RestClient.getGatewayBotAsync(
+  &mut this,
+  net: &mut Net,
+  rng: &mut Rng,
+  clock: &mut Clock
+): Result<String, String> {
+  val r = this.requestAsync(net, rng, clock, "GET", "/gateway/bot", Bytes(), "")
+  val resp = when (r) {
+    is Ok -> r.value.share()
+    is Err -> return Err(r.error.share())
+  }
+  val ok = restExpect2xx(resp)
+  val bodyStr = when (ok) {
+    is Ok -> ok.value.share()
+    is Err -> return Err(ok.error.share())
+  }
+  decodeGatewayBotUrl(bodyStr)
+}
+
+suspend fun RestClient.getCurrentUserAsync(
+  &mut this,
+  net: &mut Net,
+  rng: &mut Rng,
+  clock: &mut Clock
+): Result<User, String> {
+  val r = this.requestAsync(net, rng, clock, "GET", "/users/@me", Bytes(), "")
+  val resp = when (r) {
+    is Ok -> r.value.share()
+    is Err -> return Err(r.error.share())
+  }
+  val ok = restExpect2xx(resp)
+  val bodyStr = when (ok) {
+    is Ok -> ok.value.share()
+    is Err -> return Err(ok.error.share())
+  }
+  restDecodeUserBody(bodyStr)
+}
+
+suspend fun RestClient.sendMessageAsync(
+  &mut this,
+  net: &mut Net,
+  rng: &mut Rng,
+  clock: &mut Clock,
+  channelId: Snowflake,
+  params: &CreateMessageParams
+): Result<Message, String> {
+  val path = "/channels/${channelId.toString()}/messages"
+  val payload = encodeCreateMessageJson(params).utf8
+  val r = this.requestAsync(net, rng, clock, "POST", path, payload, "application/json")
+  val resp = when (r) {
+    is Ok -> r.value.share()
+    is Err -> return Err(r.error.share())
+  }
+  val ok = restExpect2xx(resp)
+  val bodyStr = when (ok) {
+    is Ok -> ok.value.share()
+    is Err -> return Err(ok.error.share())
+  }
+  decodeMessageJson(bodyStr)
+}
+
+suspend fun RestClient.sendTextAsync(
+  &mut this,
+  net: &mut Net,
+  rng: &mut Rng,
+  clock: &mut Clock,
+  channelId: Snowflake,
+  content: &String
+): Result<Message, String> {
+  val params = messageBuilder().withContent(content)
+  this.sendMessageAsync(net, rng, clock, channelId, params)
+}
+
+suspend fun RestClient.sendEmbedAsync(
+  &mut this,
+  net: &mut Net,
+  rng: &mut Rng,
+  clock: &mut Clock,
+  channelId: Snowflake,
+  e: Embed
+): Result<Message, String> {
+  val params = messageBuilder().embed(e)
+  this.sendMessageAsync(net, rng, clock, channelId, params)
+}
+
+suspend fun RestClient.sendMessageWithFileAsync(
+  &mut this,
+  net: &mut Net,
+  rng: &mut Rng,
+  clock: &mut Clock,
+  channelId: Snowflake,
+  params: &CreateMessageParams,
+  filename: &String,
+  fileBytes: &Bytes,
+  contentType: &String
+): Result<Message, String> {
+  val path = "/channels/${channelId.toString()}/messages"
+  val boundary = restGenerateBoundary(rng)
+  val payloadJson = encodeCreateMessageJson(params)
+  val mpBody = encodeMultipartFormData(boundary, payloadJson, filename, fileBytes, contentType)
+  val mpCt = "multipart/form-data; boundary=${boundary}"
+  val r = this.requestAsync(net, rng, clock, "POST", path, mpBody, mpCt)
+  val resp = when (r) {
+    is Ok -> r.value.share()
+    is Err -> return Err(r.error.share())
+  }
+  val ok = restExpect2xx(resp)
+  val bodyStr = when (ok) {
+    is Ok -> ok.value.share()
+    is Err -> return Err(ok.error.share())
+  }
+  decodeMessageJson(bodyStr)
+}
+
+suspend fun RestClient.editMessageAsync(
+  &mut this,
+  net: &mut Net,
+  rng: &mut Rng,
+  clock: &mut Clock,
+  channelId: Snowflake,
+  messageId: Snowflake,
+  content: &String,
+  embeds: &Buf<Embed>
+): Result<Message, String> {
+  val path = "/channels/${channelId.toString()}/messages/${messageId.toString()}"
+  val payload = encodeEditMessageJson(content, embeds).utf8
+  val r = this.requestAsync(net, rng, clock, "PATCH", path, payload, "application/json")
+  val resp = when (r) {
+    is Ok -> r.value.share()
+    is Err -> return Err(r.error.share())
+  }
+  val ok = restExpect2xx(resp)
+  val bodyStr = when (ok) {
+    is Ok -> ok.value.share()
+    is Err -> return Err(ok.error.share())
+  }
+  decodeMessageJson(bodyStr)
+}
+
+suspend fun RestClient.deleteMessageAsync(
+  &mut this,
+  net: &mut Net,
+  rng: &mut Rng,
+  clock: &mut Clock,
+  channelId: Snowflake,
+  messageId: Snowflake
+): Result<Bool, String> {
+  val path = "/channels/${channelId.toString()}/messages/${messageId.toString()}"
+  val r = this.requestAsync(net, rng, clock, "DELETE", path, Bytes(), "")
+  val resp = when (r) {
+    is Ok -> r.value.share()
+    is Err -> return Err(r.error.share())
+  }
+  val ok = restExpect2xx(resp)
+  when (ok) {
+    is Ok -> Ok(true)
+    is Err -> Err(ok.error.share())
+  }
+}
+
+suspend fun RestClient.createReactionAsync(
+  &mut this,
+  net: &mut Net,
+  rng: &mut Rng,
+  clock: &mut Clock,
+  channelId: Snowflake,
+  messageId: Snowflake,
+  emoji: &String
+): Result<Bool, String> {
+  val encEmoji = urlEncodePathSegment(emoji)
+  val path = "/channels/${channelId.toString()}/messages/${messageId.toString()}/reactions/${encEmoji}/@me"
+  val r = this.requestAsync(net, rng, clock, "PUT", path, Bytes(), "")
+  val resp = when (r) {
+    is Ok -> r.value.share()
+    is Err -> return Err(r.error.share())
+  }
+  val ok = restExpect2xx(resp)
+  when (ok) {
+    is Ok -> Ok(true)
+    is Err -> Err(ok.error.share())
+  }
+}
+
+suspend fun RestClient.getChannelAsync(
+  &mut this,
+  net: &mut Net,
+  rng: &mut Rng,
+  clock: &mut Clock,
+  channelId: Snowflake
+): Result<Channel, String> {
+  val path = "/channels/${channelId.toString()}"
+  val r = this.requestAsync(net, rng, clock, "GET", path, Bytes(), "")
+  val resp = when (r) {
+    is Ok -> r.value.share()
+    is Err -> return Err(r.error.share())
+  }
+  val ok = restExpect2xx(resp)
+  val bodyStr = when (ok) {
+    is Ok -> ok.value.share()
+    is Err -> return Err(ok.error.share())
+  }
+  decodeChannelJson(bodyStr)
+}
+
+suspend fun RestClient.getGuildAsync(
+  &mut this,
+  net: &mut Net,
+  rng: &mut Rng,
+  clock: &mut Clock,
+  guildId: Snowflake
+): Result<Guild, String> {
+  val path = "/guilds/${guildId.toString()}"
+  val r = this.requestAsync(net, rng, clock, "GET", path, Bytes(), "")
+  val resp = when (r) {
+    is Ok -> r.value.share()
+    is Err -> return Err(r.error.share())
+  }
+  val ok = restExpect2xx(resp)
+  val bodyStr = when (ok) {
+    is Ok -> ok.value.share()
+    is Err -> return Err(ok.error.share())
+  }
+  decodeGuildJson(bodyStr)
+}
+
+suspend fun RestClient.registerGlobalCommandAsync(
+  &mut this,
+  net: &mut Net,
+  rng: &mut Rng,
+  clock: &mut Clock,
+  appId: Snowflake,
+  cmd: &SlashCommandDef
+): Result<String, String> {
+  val path = "/applications/${appId.toString()}/commands"
+  val payload = encodeSlashCommandJson(cmd).utf8
+  val r = this.requestAsync(net, rng, clock, "POST", path, payload, "application/json")
+  val resp = when (r) {
+    is Ok -> r.value.share()
+    is Err -> return Err(r.error.share())
+  }
+  restExpect2xx(resp)
+}
+
+suspend fun RestClient.registerGuildCommandAsync(
+  &mut this,
+  net: &mut Net,
+  rng: &mut Rng,
+  clock: &mut Clock,
+  appId: Snowflake,
+  guildId: Snowflake,
+  cmd: &SlashCommandDef
+): Result<String, String> {
+  val path = "/applications/${appId.toString()}/guilds/${guildId.toString()}/commands"
+  val payload = encodeSlashCommandJson(cmd).utf8
+  val r = this.requestAsync(net, rng, clock, "POST", path, payload, "application/json")
+  val resp = when (r) {
+    is Ok -> r.value.share()
+    is Err -> return Err(r.error.share())
+  }
+  restExpect2xx(resp)
+}
+
+suspend fun RestClient.respondInteractionAsync(
+  &mut this,
+  net: &mut Net,
+  rng: &mut Rng,
+  clock: &mut Clock,
+  interactionId: Snowflake,
+  interactionToken: &String,
+  resp: &InteractionResponse
+): Result<Bool, String> {
+  val encTok = urlEncodePathSegment(interactionToken)
+  val path = "/interactions/${interactionId.toString()}/${encTok}/callback"
+  val payload = encodeInteractionResponseJson(resp).utf8
+  val r = this.requestAsync(net, rng, clock, "POST", path, payload, "application/json")
+  val httpResp = when (r) {
+    is Ok -> r.value.share()
+    is Err -> return Err(r.error.share())
+  }
+  val ok = restExpect2xx(httpResp)
+  when (ok) {
+    is Ok -> Ok(true)
+    is Err -> Err(ok.error.share())
+  }
+}
+
+suspend fun RestClient.editOriginalInteractionResponseAsync(
+  &mut this,
+  net: &mut Net,
+  rng: &mut Rng,
+  clock: &mut Clock,
+  appId: Snowflake,
+  interactionToken: &String,
+  content: &String,
+  embeds: &Buf<Embed>
+): Result<Message, String> {
+  val encTok = urlEncodePathSegment(interactionToken)
+  val path = "/webhooks/${appId.toString()}/${encTok}/messages/@original"
+  val payload = encodeEditMessageJson(content, embeds).utf8
+  val r = this.requestAsync(net, rng, clock, "PATCH", path, payload, "application/json")
+  val resp = when (r) {
+    is Ok -> r.value.share()
+    is Err -> return Err(r.error.share())
+  }
+  val ok = restExpect2xx(resp)
+  val bodyStr = when (ok) {
+    is Ok -> ok.value.share()
+    is Err -> return Err(ok.error.share())
+  }
+  decodeMessageJson(bodyStr)
+}
