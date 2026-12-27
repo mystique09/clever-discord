@@ -1733,3 +1733,126 @@ law gateway_config_builder_configuration(): {
     cfg1.connectTimeoutMs == 5000u64 &&
     cfg1.pollSliceMs == 100u64
 }
+
+// ============================================================================================
+// 8. Bot Handler API (`parsePrefixedCommand`, `BotActions`, `BotHandlers`, `dispatchHandlersPure`)
+// ============================================================================================
+
+private fun lawNamedPingHandler(bot: &BotView, msg: &Message, args: &String): BotActions =
+  botActions()
+    .reply(msg, "pong ${bot.latencyMs}ms ${args}")
+    .react(msg, "🏓")
+
+private fun lawNamedSlashHello(bot: &BotView, inter: &Interaction): BotActions {
+  val name = inter.optionStr("name") ?: inter.user.displayName()
+  botActions().respond(inter, replyText("hi ${name}"))
+}
+
+law bot_parse_prefixed_command_cases(): {
+  val c1 = parsePrefixedCommand("!PING", "!")
+  val c2 = parsePrefixedCommand("!Echo   hello world  ", "!")
+  val c3 = parsePrefixedCommand("!", "!")
+  val c4 = parsePrefixedCommand("hello", "!")
+  val c5 = parsePrefixedCommand("?help me", "?")
+  val c6 = parsePrefixedCommand("!ping", "")
+
+  val ok1 = c1 != null && c1 == ParsedCommand("ping", "")
+  val ok2 = c2 != null && c2 == ParsedCommand("echo", "hello world")
+  val ok3 = c3 == null
+  val ok4 = c4 == null
+  val ok5 = c5 != null && c5 == ParsedCommand("help", "me")
+  val ok6 = c6 == null
+  ok1 && ok2 && ok3 && ok4 && ok5 && ok6
+}
+
+law bot_actions_builder_collects_in_order(): {
+  val msg = Message(
+    snowflake(100u64),
+    snowflake(200u64),
+    snowflake(300u64),
+    emptyUser(),
+    "!ping",
+    "",
+    false,
+    false,
+    Buf<Embed>(),
+    Buf<Attachment>(),
+    snowflakeZero()
+  )
+  val acts = botActions()
+    .log("starting")
+    .reply(msg, "pong")
+    .react(msg, "🏓")
+    .stop()
+
+  acts.len() == 4u64 &&
+    acts.items[0u64] == BotAction.Log("starting") &&
+    acts.items[1u64] == BotAction.Reply(snowflake(200u64), snowflake(100u64), "pong") &&
+    acts.items[2u64] == BotAction.React(snowflake(200u64), snowflake(100u64), "🏓") &&
+    acts.items[3u64] == BotAction.Stop
+}
+
+law bot_handlers_named_function_and_lambda_dispatch(): {
+  val b = discordBot("tok")
+    .prefix("!")
+    .onReady { _, ready -> botActions().log("ready:${ready.user.username}") }
+    .onCommand("Ping", lawNamedPingHandler)
+    .onCommand("echo") { _, msg, args -> botActions().reply(msg, args) }
+    .onSlash("Hello", lawNamedSlashHello)
+    .onGuildCreate { _, g -> botActions().log("guild:${g.name}") }
+
+  val selfU = User(snowflake(999u64), "CleverBot", "0", "Clever Bot", true, "")
+  val human = User(snowflake(123u64), "alice", "0", "Alice", false, "")
+  val view = BotView("!", 37u64, true, selfU.share())
+
+  // 1. READY event hits lambda
+  val readyEv = GatewayEvent.Ready(ReadyData(10u64, selfU.share(), "sess-1", "wss://r", 2u64))
+  val readyActs = dispatchHandlersPure(b.handlers, view, readyEv)
+  val readyOk = readyActs.len() == 1u64 && readyActs.items[0u64] == BotAction.Log("ready:CleverBot")
+
+  // 2. Named command handler `!ping hi` (case-insensitive registration & invocation)
+  val pingMsg = Message(
+    snowflake(10u64), snowflake(20u64), snowflake(30u64), human.share(), "!PING hi", "",
+    false, false, Buf<Embed>(), Buf<Attachment>(), snowflakeZero()
+  )
+  val pingActs = dispatchHandlersPure(b.handlers, view, GatewayEvent.MessageCreate(pingMsg))
+  val pingOk = pingActs.len() == 2u64 &&
+    pingActs.items[0u64] == BotAction.Reply(snowflake(20u64), snowflake(10u64), "pong 37ms hi") &&
+    pingActs.items[1u64] == BotAction.React(snowflake(20u64), snowflake(10u64), "🏓")
+
+  // 3. Lambda command handler `!echo cleverlang`
+  val echoMsg = Message(
+    snowflake(11u64), snowflake(20u64), snowflake(30u64), human.share(), "!echo cleverlang", "",
+    false, false, Buf<Embed>(), Buf<Attachment>(), snowflakeZero()
+  )
+  val echoActs = dispatchHandlersPure(b.handlers, view, GatewayEvent.MessageCreate(echoMsg))
+  val echoOk = echoActs.len() == 1u64 &&
+    echoActs.items[0u64] == BotAction.Reply(snowflake(20u64), snowflake(11u64), "cleverlang")
+
+  // 4. Bot-authored `!ping` is ignored by `.onCommand`
+  val botMsg = Message(
+    snowflake(12u64), snowflake(20u64), snowflake(30u64), selfU.share(), "!ping self", "",
+    false, false, Buf<Embed>(), Buf<Attachment>(), snowflakeZero()
+  )
+  val botActs = dispatchHandlersPure(b.handlers, view, GatewayEvent.MessageCreate(botMsg))
+  val botSkipOk = botActs.len() == 0u64
+
+  // 5. Named slash handler `/hello name="Ben"`
+  var opts = Buf<InteractionOption>()
+  opts.push(InteractionOption("name", OPT_STRING, "Ben", 0i64, false))
+  val inter = Interaction(
+    snowflake(77u64), snowflake(88u64), INTERACTION_APPLICATION_COMMAND, "tok-77",
+    snowflake(30u64), snowflake(20u64), human.share(), "hello", "", opts
+  )
+  val slashActs = dispatchHandlersPure(b.handlers, view, GatewayEvent.InteractionCreate(inter))
+  val slashOk = slashActs.len() == 1u64 &&
+    slashActs.items[0u64] == BotAction.RespondInteraction(snowflake(77u64), "tok-77", replyText("hi Ben"))
+
+  // 6. GuildCreate lambda
+  val gEv = GatewayEvent.GuildCreate(Guild(snowflake(30u64), "CleverGuild", "", snowflake(123u64), 5u64))
+  val gActs = dispatchHandlersPure(b.handlers, view, gEv)
+  val gOk = gActs.len() == 1u64 && gActs.items[0u64] == BotAction.Log("guild:CleverGuild")
+
+  readyOk && pingOk && echoOk && botSkipOk && slashOk && gOk
+}
+
