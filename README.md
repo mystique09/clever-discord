@@ -3,17 +3,27 @@
 Pure CleverLang Discord Bot library for **Discord Gateway v10** and **Discord REST API v10** — built end-to-end without OpenSSL, libcurl, or C wrappers.
 
 - **Zero `unsafe`**, **zero `extern`** across all `src/*.clvr`, `examples/*.clvr`, and `vendor/tls13_p384/src/*.clvr`
+- **Two Idiomatic Handler APIs** (unified on one event loop with zero indirect calls):
+  - **Fluent `.on*` Callbacks** (`.onReady`, `.onResumed`, `.onMessage`, `.onCommand`, `.onSlash`, `.onInteraction`, `.onGuildCreate`, `.onError`): pass either **named functions** or **inline lambdas** returning pure `BotActions` — zero capability boilerplate inside callbacks and 100% unit-testable via `dispatchHandlersPure` in `clever test`!
+  - **Stateful `trait BotHandler`** (Serenity-style): implement only the callbacks you care about (every method has a default empty body) on your own state struct with `&mut this`, `&mut DiscordBot`, and explicit capabilities (`net`, `rng`, `clock`, `out`).
 - **Discord Gateway v10 (`wss://` over TLS 1.3)**: Sans-I/O protocol state machine (`GatewayMachine`) plus live sync & `suspend` async `GatewayClient` over `clever-ws` with jittered heartbeats, latency tracking, zombie detection, `OP_RECONNECT`/`OP_INVALID_SESSION` handling, `OP_RESUME` with `resume_gateway_url`, close-code classification (`4000`..`4014`), and exponential backoff
 - **Discord REST API v10 (`https://` over TLS 1.3 + P-384)**: Vendored pure-CleverLang `tls13_p384` supporting ECDSA P-384 (`secp384r1` / `ecdsa-with-SHA384`) alongside P-256 (`WE6` for `discord.com` & `cdn.discordapp.com`, `WE1`/`WE2` for `gateway.discord.gg`), HTTP/1.1 framing, RFC 9112 chunked transfer decoding, RFC 1952 `gzip` decompression, and binary-safe `multipart/form-data` file uploads
 - **Discord Rate Limiting**: Per-route bucket store preserving major parameters (`channels/{id}`, `guilds/{id}`, `webhooks/{id}/{token}`), 50 req/sec global sliding window, and automatic HTTP `429` retry-after backoff
-- **Rich Bot Ergonomics**: Fluent `discordBot(token)` builder, `DiscordBot` high-level sync + `suspend` async API, prefixed command parser (`parsePrefixedCommand`), rich `Embed` / `MessageBuilder` / `SlashCommandDef` builders, `InteractionResponse` helpers (`replyText`, `replyEphemeral`, `replyEmbed`), redacted `BotToken` (`Show`), 64-bit `Snowflake` codec, permission bitfield helpers, and pure Ed25519 webhook interaction signature verification (`verifyDiscordInteractionSignature`)
+- **Rich Discord Primitives**: `Embed` / `MessageBuilder` / `SlashCommandDef` builders, `InteractionResponse` helpers (`replyText`, `replyEphemeral`, `replyEmbed`), redacted `BotToken` (`Show`), 64-bit `Snowflake` codec, permission bitfield helpers, and pure Ed25519 webhook interaction signature verification (`verifyDiscordInteractionSignature`)
 
 ## Quickstart
 
-Create a bot that responds to `!ping`, `!info`, `!echo`, and `/ping` (see [`examples/ping_bot.clvr`](examples/ping_bot.clvr)):
+### 1. Fluent `.on*` Callbacks (Named Functions + Lambdas)
+
+Pass named functions or inline lambdas directly to `.onReady`, `.onCommand`, `.onSlash`, `.onMessage`, etc. (see [`examples/ping_bot.clvr`](examples/ping_bot.clvr)):
 
 ```clever
 import clever_discord.*
+
+fun handlePing(bot: &BotView, msg: &Message, args: &String): BotActions =
+  botActions()
+    .reply(msg, "Pong! Gateway latency: ${bot.latencyMs}ms")
+    .react(msg, "🏓")
 
 partial fun main(io: Io): U64 {
   var net = io.net
@@ -23,75 +33,61 @@ partial fun main(io: Io): U64 {
   var err = io.err
 
   val tokBytes = io.args.env(b"DISCORD_TOKEN")
-  if (tokBytes == null) {
-    err.println("error: set DISCORD_TOKEN environment variable")
-    return 1u64
-  }
+  if (tokBytes == null) { err.println("set DISCORD_TOKEN"); return 1u64 }
   val token = String.fromUtf8(tokBytes) ?: ""
 
-  var bot = discordBot(token)
+  val res = discordBot(token)
     .intents(INTENT_DEFAULT_BOT)
     .prefix("!")
     .playing("CleverLang | !ping")
-    .build()
+    .onReady { _, ready ->
+      botActions().log("Ready as ${ready.user.username} in ${ready.guildCount} guilds")
+    }
+    .onCommand("ping", handlePing)
+    .onCommand("echo") { _, msg, text ->
+      botActions().reply(msg, text)
+    }
+    .onSlash("ping") { bot, inter ->
+      botActions().respond(inter, replyText("Pong! Latency: ${bot.latencyMs}ms"))
+    }
+    .run(net, rng, clock, out)
 
-  net.trapSignals()
-  val connRes = bot.connect(net, rng, clock)
-  when (connRes) {
-    is Ok -> {}
-    is Err -> { err.println("connect failed: ${connRes.error}"); return 1u64 }
+  when (res) { is Ok -> 0u64; is Err -> { err.println(res.error); 1u64 } }
+}
+```
+
+### 2. Stateful `trait BotHandler` (Serenity-Style)
+
+When your bot holds mutable state (counters, caches, DB/Redis clients) or needs imperative I/O inside handlers, implement `BotHandler` (see [`examples/slash_bot.clvr`](examples/slash_bot.clvr)):
+
+```clever
+data CounterBot(val pings: U64)
+
+impl BotHandler for CounterBot {
+  fun onReady(&mut this, bot: &mut DiscordBot, net: &mut Net, rng: &mut Rng, clock: &mut Clock, out: &mut Out, ready: &ReadyData) {
+    out.println("Logged in as ${ready.user.username}")
   }
 
-  while (bot.isRunning() && net.stopped() == 0u64) {
-    val evRes = bot.nextEvent(net, rng, clock)
-    when (evRes) {
-      is Err -> { err.println("gateway error: ${evRes.error}"); break }
-      is Ok -> {
-        val evOpt = evRes.value.share()
-        if (evOpt != null) {
-          val ev: GatewayEvent = evOpt
-          when (ev) {
-            is GatewayEvent.Ready -> {
-              val r = ev.ready.share()
-              out.println("Ready as ${r.user.username} (${r.user.id.toString()}) in ${r.guildCount} guilds")
-            }
-            is GatewayEvent.MessageCreate -> {
-              val msg = ev.message.share()
-              val cmdOpt = bot.matchCommand(msg)
-              if (cmdOpt != null) {
-                val cmd: ParsedCommand = cmdOpt
-                if (cmd.name == "ping") {
-                  val r1 = bot.reply(net, rng, clock, msg, "Pong! Gateway latency: ${bot.latencyMs()}ms")
-                  val r2 = bot.react(net, rng, clock, msg, "🏓")
-                  when (r1) { is Ok -> {}; is Err -> err.println("reply failed: ${r1.error}") }
-                  when (r2) { is Ok -> {}; is Err -> err.println("react failed: ${r2.error}") }
-                }
-              }
-            }
-            is GatewayEvent.InteractionCreate -> {
-              val inter = ev.interaction.share()
-              if (inter.kind == INTERACTION_APPLICATION_COMMAND && inter.commandName == "ping") {
-                val _ = bot.respond(net, rng, clock, inter, replyText("Pong! Latency: ${bot.latencyMs()}ms"))
-              }
-            }
-            else -> {}
-          }
-        }
-      }
+  fun onCommand(&mut this, bot: &mut DiscordBot, net: &mut Net, rng: &mut Rng, clock: &mut Clock, out: &mut Out, msg: &Message, cmd: &ParsedCommand) {
+    if (cmd.name == "ping") {
+      val n = this.pings + 1u64
+      this = CounterBot(n)
+      val _ = bot.reply(net, rng, clock, msg, "Pong #${n}! (${bot.latencyMs()}ms)")
     }
   }
-
-  bot.shutdown(net, rng)
-  0u64
 }
+
+// In main:
+var handler = CounterBot(0u64)
+val _ = discordBot(token).runWith(net, rng, clock, out, handler)
 ```
 
 ## Examples
 
 | Example | Token Required | What It Demonstrates |
 |---|---|---|
-| `examples/ping_bot.clvr` | `DISCORD_TOKEN` | Full bot with `Ctrl+C` (`net.trapSignals()`), `!ping` + 🏓 reaction, `!info` rich Embed, `!echo`, and `/ping` interaction |
-| `examples/slash_bot.clvr` | `DISCORD_TOKEN`, `DISCORD_APP_ID`, optional `DISCORD_GUILD_ID` | Registers `/hello [name]` & `/echo <text> [ephemeral]` via REST and replies with `replyEmbed` / `replyEphemeral` |
+| `examples/ping_bot.clvr` | `DISCORD_TOKEN` | Fluent `.on*` handler bot mixing named functions (`handlePing`, `handleInfo`) and inline lambdas (`!echo`, `/ping`, `onReady`, `Ctrl+C` shutdown) |
+| `examples/slash_bot.clvr` | `DISCORD_TOKEN`, `DISCORD_APP_ID`, optional `DISCORD_GUILD_ID` | Stateful `trait BotHandler` (`SlashBotHandler`) registering `/hello [name]` & `/echo <text> [ephemeral]` and tracking live invocation counts |
 | `examples/mock_gateway_test.clvr` | None | Self-contained TCP loopback test: local `WsHub` mock Gateway v10 exercising `OP_HELLO`, `OP_IDENTIFY`, `READY`, `OP_HEARTBEAT`/`ACK`, `MESSAGE_CREATE`, `INTERACTION_CREATE`, `OP_RECONNECT`, `OP_RESUME`, `RESUMED`, and Close `1000` |
 | `examples/live_discord_probe.clvr` | None | Live smoke test against production Discord: `GET https://discord.com/api/v10/gateway` (TLS 1.3 P-384 `WE6` + gzip) + `wss://gateway.discord.gg` (`WE1` P-256 + RFC 6455) `OP_HELLO` check |
 
@@ -108,11 +104,11 @@ clever c examples/mock_gateway_test.clvr --exe -o mock_gateway_test
 clever c examples/live_discord_probe.clvr --exe -o live_discord_probe
 ./live_discord_probe
 
-# 3. Run the Ping Bot
+# 3. Run the Ping Bot (fluent `.on*` handlers)
 clever c examples/ping_bot.clvr --exe -o ping_bot
 DISCORD_TOKEN="your-bot-token" ./ping_bot
 
-# 4. Run the Slash Command Bot (guild registration is instant; omit DISCORD_GUILD_ID for global)
+# 4. Run the Slash Command Bot (stateful `trait BotHandler`)
 clever c examples/slash_bot.clvr --exe -o slash_bot
 DISCORD_TOKEN="your-bot-token" DISCORD_APP_ID="123456789012345678" DISCORD_GUILD_ID="987654321098765432" ./slash_bot
 ```
@@ -152,7 +148,7 @@ clever test src/laws.clvr --n 100
 | `src/anchors.clvr` | Embedded DER trust anchors for Google Trust Services `WE1` (P-256), `WE2` (P-256), and `WE6` (P-384) |
 | `src/rest.clvr` | Pure-CleverLang HTTP/1.1 + TLS 1.3 (`tls13_p384`) REST v10 client (sync & `suspend` async), chunked/gzip decoding, `multipart/form-data`, automatic 429 retries, and Ed25519 webhook signature verification |
 | `src/gateway.clvr` | Sans-I/O `GatewayMachine` protocol state machine and live `GatewayClient` (sync & `suspend` async) over `clever-ws` |
-| `src/bot.clvr` | `parsePrefixedCommand`, fluent `BotBuilder` (`discordBot`), and high-level `DiscordBot` API (sync & `suspend` async) |
-| `src/laws.clvr` | Property-based and deterministic protocol verification laws (`clever test`) |
+| `src/bot.clvr` | `parsePrefixedCommand`, `BotView`, `BotAction`/`BotActions`, `trait BotHandler`, fluent `BotBuilder` (`.onReady`/`.onCommand`/`.onSlash`/etc. + `.run`/`.runWith`), and high-level `DiscordBot` |
+| `src/laws.clvr` | Property-based and deterministic protocol & handler verification laws (`clever test`) |
 | `vendor/tls13_p384/` | Vendored pure-CleverLang TLS 1.3 engine extended with ECDSA P-384 (`secp384r1` + SHA-384) for Discord's `WE6` CA |
 | `examples/` | Runnable `ping_bot.clvr`, `slash_bot.clvr`, `mock_gateway_test.clvr`, and `live_discord_probe.clvr` |

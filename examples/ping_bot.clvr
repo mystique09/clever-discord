@@ -1,6 +1,8 @@
 import clever_discord.*
 
-// Minimal, idiomatic Discord bot built with `clever-discord` (0 unsafe, 0 extern).
+// Minimal, handler-based Discord bot built with `clever-discord` (0 unsafe, 0 extern).
+// Demonstrates the fluent `.on*` callback API accepting BOTH named functions (`.onCommand("ping", handlePing)`)
+// and inline lambdas (`.onReady { ... }`, `.onCommand("echo") { ... }`, `.onSlash("ping") { ... }`).
 //
 // Environment variables:
 //   DISCORD_TOKEN  - Bot token from the Discord Developer Portal (required)
@@ -12,6 +14,26 @@ import clever_discord.*
 //   /ping          - Responds to a `/ping` slash command interaction with Gateway latency
 //
 // Press Ctrl+C (SIGINT / SIGTERM) for a graceful RFC 6455 Close 1000 shutdown.
+
+// Pure, directly testable named command handler (zero I/O capabilities required!).
+fun handlePing(bot: &BotView, msg: &Message, args: &String): BotActions =
+  botActions()
+    .reply(msg, "Pong! Gateway latency: ${bot.latencyMs}ms")
+    .react(msg, "🏓")
+
+fun handleInfo(bot: &BotView, msg: &Message, args: &String): BotActions {
+  val version = CLEVER_DISCORD_VERSION
+  val infoCard = embed()
+    .withTitle("clever-discord Bot Info")
+    .withDescription("Pure CleverLang Discord API v10 & Gateway v10 bot (0 unsafe, 0 extern).")
+    .withColor(0x5865F2u32)
+    .addField("Bot", bot.selfDisplayName(), true)
+    .addField("Runtime", "CleverLang (pure TLS 1.3 + RFC 6455)", true)
+    .addField("Message Timestamp (ms)", "${msg.id.timestampMs()}", true)
+    .addField("Channel ID", msg.channelId.toString(), true)
+    .withFooter("clever-discord v${version}", "")
+  botActions().replyEmbed(msg, infoCard)
+}
 
 partial fun main(io: Io): U64 {
   var net = io.net
@@ -33,110 +55,40 @@ partial fun main(io: Io): U64 {
   }
 
   val version = CLEVER_DISCORD_VERSION
-  var bot = discordBot(token)
+  out.println("Connecting to Discord Gateway v10 (clever-discord v${version})...")
+
+  val runRes = discordBot(token)
     .intents(INTENT_DEFAULT_BOT)
     .prefix("!")
     .playing("CleverLang | !ping")
-    .build()
+    .onReady { _, ready ->
+      botActions().log("Ready! Logged in as ${ready.user.username} (ID: ${ready.user.id.toString()}) across ${ready.guildCount} guilds.")
+    }
+    .onResumed { _ ->
+      botActions().log("Gateway session resumed.")
+    }
+    .onCommand("ping", handlePing)
+    .onCommand("info", handleInfo)
+    .onCommand("echo") { _, msg, text ->
+      val body = if (text.utf8.len > 0u64) { text.share() } else { "Usage: !echo <text>" }
+      botActions().reply(msg, body)
+    }
+    .onSlash("ping") { bot, inter ->
+      botActions().respond(inter, replyText("Pong! Latency: ${bot.latencyMs}ms"))
+    }
+    .onError { _, reason ->
+      botActions().log("Gateway error: ${reason}")
+    }
+    .run(net, rng, clock, out)
 
-  net.trapSignals()
-  out.println("Connecting to Discord Gateway v10 (clever-discord v${version})...")
-
-  val connRes = bot.connect(net, rng, clock)
-  when (connRes) {
-    is Ok -> {}
+  when (runRes) {
+    is Ok -> {
+      out.println("Shut down cleanly.")
+      0u64
+    }
     is Err -> {
-      err.println("Failed to connect: ${connRes.error}")
-      return 1u64
+      err.println("Bot exited with error: ${runRes.error}")
+      1u64
     }
   }
-
-  while (bot.isRunning() && net.stopped() == 0u64) {
-    val evRes = bot.nextEvent(net, rng, clock)
-    when (evRes) {
-      is Err -> {
-        err.println("Gateway error: ${evRes.error}")
-        break
-      }
-      is Ok -> {
-        val evOpt = evRes.value.share()
-        if (evOpt != null) {
-          val ev: GatewayEvent = evOpt
-          when (ev) {
-            is GatewayEvent.Ready -> {
-              val r = ev.ready.share()
-              out.println("Ready! Logged in as ${r.user.username} (ID: ${r.user.id.toString()}) across ${r.guildCount} guilds.")
-            }
-            is GatewayEvent.Resumed -> {
-              out.println("Gateway session resumed.")
-            }
-            is GatewayEvent.MessageCreate -> {
-              val msg = ev.message.share()
-              val cmdOpt = bot.matchCommand(msg)
-              if (cmdOpt != null) {
-                val cmd: ParsedCommand = cmdOpt
-                if (cmd.name == "ping") {
-                  val text = "Pong! Gateway latency: ${bot.latencyMs()}ms"
-                  val replyRes = bot.reply(net, rng, clock, msg, text)
-                  when (replyRes) {
-                    is Ok -> {}
-                    is Err -> err.println("reply !ping failed: ${replyRes.error}")
-                  }
-                  val reactRes = bot.react(net, rng, clock, msg, "🏓")
-                  when (reactRes) {
-                    is Ok -> {}
-                    is Err -> err.println("react !ping failed: ${reactRes.error}")
-                  }
-                } else if (cmd.name == "info") {
-                  val me = bot.selfUser.share()
-                  val botName = if (me != null) { me.displayName() } else { "clever-discord" }
-                  val infoCard = embed()
-                    .withTitle("clever-discord Bot Info")
-                    .withDescription("Pure CleverLang Discord API v10 & Gateway v10 bot (0 unsafe, 0 extern).")
-                    .withColor(0x5865F2u32)
-                    .addField("Bot", botName, true)
-                    .addField("Runtime", "CleverLang (pure TLS 1.3 + RFC 6455)", true)
-                    .addField("Message Timestamp (ms)", "${msg.id.timestampMs()}", true)
-                    .addField("Channel ID", msg.channelId.toString(), true)
-                    .withFooter("clever-discord v${version}", "")
-                  val embRes = bot.replyEmbed(net, rng, clock, msg, infoCard)
-                  when (embRes) {
-                    is Ok -> {}
-                    is Err -> err.println("reply !info failed: ${embRes.error}")
-                  }
-                } else if (cmd.name == "echo") {
-                  val replyBody = if (cmd.args.utf8.len > 0u64) {
-                    cmd.args.share()
-                  } else {
-                    "Usage: !echo <text>"
-                  }
-                  val echoRes = bot.reply(net, rng, clock, msg, replyBody)
-                  when (echoRes) {
-                    is Ok -> {}
-                    is Err -> err.println("reply !echo failed: ${echoRes.error}")
-                  }
-                }
-              }
-            }
-            is GatewayEvent.InteractionCreate -> {
-              val inter = ev.interaction.share()
-              if (inter.kind == INTERACTION_APPLICATION_COMMAND && inter.commandName == "ping") {
-                val resp = replyText("Pong! Latency: ${bot.latencyMs()}ms")
-                val respRes = bot.respond(net, rng, clock, inter, resp)
-                when (respRes) {
-                  is Ok -> {}
-                  is Err -> err.println("respond /ping failed: ${respRes.error}")
-                }
-              }
-            }
-            else -> {}
-          }
-        }
-      }
-    }
-  }
-
-  out.println("Shutting down cleanly...")
-  bot.shutdown(net, rng)
-  0u64
 }

@@ -1,6 +1,7 @@
 import clever_discord.*
 
-// Discord Slash Command bot example built with `clever-discord` (0 unsafe, 0 extern).
+// Stateful Discord Slash Command bot using the Serenity-style `trait BotHandler` API
+// (0 unsafe, 0 extern). Tracks live invocation counts across `/hello` and `/echo`.
 //
 // Environment variables:
 //   DISCORD_TOKEN     - Bot token from the Discord Developer Portal (required)
@@ -9,8 +10,89 @@ import clever_discord.*
 //                       (registers globally when omitted)
 //
 // Registered commands:
-//   /hello [name]              - Greets `name` (or caller) with a rich Embed
+//   /hello [name]              - Greets `name` (or caller) with a rich Embed & running count
 //   /echo <text> [ephemeral]   - Echoes `text` back (ephemerally when `ephemeral` is true)
+
+data SlashBotHandler(
+  val greetings: U64,
+  val echoes: U64
+)
+
+impl BotHandler for SlashBotHandler {
+  fun onReady(
+    &mut this,
+    bot: &mut DiscordBot,
+    net: &mut Net,
+    rng: &mut Rng,
+    clock: &mut Clock,
+    out: &mut Out,
+    ready: &ReadyData
+  ) {
+    out.println("Slash bot ready as ${ready.user.username} (ID: ${ready.user.id.toString()}) in ${ready.guildCount} guilds.")
+  }
+
+  fun onResumed(
+    &mut this,
+    bot: &mut DiscordBot,
+    net: &mut Net,
+    rng: &mut Rng,
+    clock: &mut Clock,
+    out: &mut Out
+  ) {
+    out.println("Gateway session resumed.")
+  }
+
+  fun onInteraction(
+    &mut this,
+    bot: &mut DiscordBot,
+    net: &mut Net,
+    rng: &mut Rng,
+    clock: &mut Clock,
+    out: &mut Out,
+    inter: &Interaction
+  ) {
+    if (inter.kind != INTERACTION_APPLICATION_COMMAND) { return }
+
+    val version = CLEVER_DISCORD_VERSION
+    if (inter.commandName == "hello") {
+      val nextCount = this.greetings + 1u64
+      this = SlashBotHandler(nextCount, this.echoes)
+      val target = inter.optionStr("name") ?: inter.user.displayName()
+      val card = embed()
+        .withTitle("Hello, ${target}!")
+        .withDescription("Greetings from a stateful CleverLang `BotHandler` slash bot.")
+        .withColor(0x57F287u32)
+        .addField("Invoked By", inter.user.displayName(), true)
+        .addField("Greeting #", "${nextCount}", true)
+        .addField("Gateway Latency", "${bot.latencyMs()}ms", true)
+        .withFooter("clever-discord v${version}", "")
+      val rr = bot.respond(net, rng, clock, inter, replyEmbed(card))
+      when (rr) {
+        is Ok -> {}
+        is Err -> out.println("respond /hello failed: ${rr.error}")
+      }
+    } else if (inter.commandName == "echo") {
+      val nextEchoes = this.echoes + 1u64
+      this = SlashBotHandler(this.greetings, nextEchoes)
+      val text = inter.optionStr("text") ?: "(empty)"
+      val isEphemeral = inter.optionBool("ephemeral") ?: false
+      val resp = if (isEphemeral) {
+        replyEphemeral(text)
+      } else {
+        replyText(text)
+      }
+      val rr = bot.respond(net, rng, clock, inter, resp)
+      when (rr) {
+        is Ok -> {}
+        is Err -> out.println("respond /echo failed: ${rr.error}")
+      }
+    }
+  }
+
+  fun onError(&mut this, bot: &mut DiscordBot, out: &mut Out, reason: &String) {
+    out.println("Gateway error: ${reason}")
+  }
+}
 
 private fun readEnvString(args: &Args, name: &Bytes): String? {
   val b = args.env(name) ?: return null
@@ -75,7 +157,6 @@ partial fun main(io: Io): U64 {
     }
   }
 
-  val version = CLEVER_DISCORD_VERSION
   var bot = discordBot(token)
     .intents(INTENT_GUILDS)
     .watching("slash commands")
@@ -109,77 +190,17 @@ partial fun main(io: Io): U64 {
     }
   }
 
-  net.trapSignals()
   out.println("Connecting to Discord Gateway v10...")
-  val connRes = bot.connect(net, rng, clock)
-  when (connRes) {
-    is Ok -> {}
+  var handler = SlashBotHandler(0u64, 0u64)
+  val runRes = bot.runWith(net, rng, clock, out, handler)
+  when (runRes) {
+    is Ok -> {
+      out.println("Shut down cleanly (served ${handler.greetings} greetings, ${handler.echoes} echoes).")
+      0u64
+    }
     is Err -> {
-      err.println("Failed to connect: ${connRes.error}")
-      return 1u64
+      err.println("Slash bot exited with error: ${runRes.error}")
+      1u64
     }
   }
-
-  while (bot.isRunning() && net.stopped() == 0u64) {
-    val evRes = bot.nextEvent(net, rng, clock)
-    when (evRes) {
-      is Err -> {
-        err.println("Gateway error: ${evRes.error}")
-        break
-      }
-      is Ok -> {
-        val evOpt = evRes.value.share()
-        if (evOpt != null) {
-          val ev: GatewayEvent = evOpt
-          when (ev) {
-            is GatewayEvent.Ready -> {
-              val r = ev.ready.share()
-              out.println("Slash bot ready as ${r.user.username} (ID: ${r.user.id.toString()}) in ${r.guildCount} guilds.")
-            }
-            is GatewayEvent.Resumed -> {
-              out.println("Gateway session resumed.")
-            }
-            is GatewayEvent.InteractionCreate -> {
-              val inter = ev.interaction.share()
-              if (inter.kind == INTERACTION_APPLICATION_COMMAND) {
-                if (inter.commandName == "hello") {
-                  val target = inter.optionStr("name") ?: inter.user.displayName()
-                  val card = embed()
-                    .withTitle("Hello, ${target}!")
-                    .withDescription("Greetings from a pure CleverLang Discord slash bot.")
-                    .withColor(0x57F287u32)
-                    .addField("Invoked By", inter.user.displayName(), true)
-                    .addField("Gateway Latency", "${bot.latencyMs()}ms", true)
-                    .withFooter("clever-discord v${version}", "")
-                  val rr = bot.respond(net, rng, clock, inter, replyEmbed(card))
-                  when (rr) {
-                    is Ok -> {}
-                    is Err -> err.println("respond /hello failed: ${rr.error}")
-                  }
-                } else if (inter.commandName == "echo") {
-                  val text = inter.optionStr("text") ?: "(empty)"
-                  val isEphemeral = inter.optionBool("ephemeral") ?: false
-                  val resp = if (isEphemeral) {
-                    replyEphemeral(text)
-                  } else {
-                    replyText(text)
-                  }
-                  val rr = bot.respond(net, rng, clock, inter, resp)
-                  when (rr) {
-                    is Ok -> {}
-                    is Err -> err.println("respond /echo failed: ${rr.error}")
-                  }
-                }
-              }
-            }
-            else -> {}
-          }
-        }
-      }
-    }
-  }
-
-  out.println("Shutting down cleanly...")
-  bot.shutdown(net, rng)
-  0u64
 }
